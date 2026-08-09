@@ -1,8 +1,15 @@
 # JMComic WebUI 会话接力档案 · code01
 
-更新时间：2026-08-07 01:57（24 小时制）  
+更新时间：2026-08-09 21:19（24 小时制）
 项目目录：`/Users/wang/Documents/Codex/Codex Proj/jm下载/JMComic-WebUI`  
 用途：交给下一个会话继续开发、验证和收尾。
+
+## 2026-08-09 下载取消异常聚合修复
+
+- `backend/services/downloader.py` 在 `jmcomic.download_album()` 边界统一检查 cancellation event，将上游聚合的多图片取消异常转换为单一 `DownloadCancelled`。
+- 任务最终状态为 `cancelled`，UI 错误仅显示“任务已取消，临时目录已保留”；非取消异常仍按原错误处理。
+- 新增 `backend/tests/test_downloader_cancellation.py`，覆盖异常规范化、真实错误保留和单 worker 继续处理后续任务。
+- 回归测试共 23 项全部通过。详见 `docs/bug-log-26-08-09 2119.md`。
 
 ## 一、本次会话完成内容
 

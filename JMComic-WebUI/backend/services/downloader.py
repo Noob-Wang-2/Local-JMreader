@@ -15,6 +15,27 @@ class DownloadCancelled(RuntimeError):
     pass
 
 
+CANCELLED_MESSAGE = "任务已取消，临时目录已保留"
+
+
+def download_album_with_cancellation(
+    download_album: Callable[..., Any],
+    is_cancelled: Callable[[], bool],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Normalize upstream worker exception aggregation into one cancellation."""
+    try:
+        result = download_album(*args, **kwargs)
+    except Exception as error:
+        if is_cancelled():
+            raise DownloadCancelled(CANCELLED_MESSAGE) from error
+        raise
+    if is_cancelled():
+        raise DownloadCancelled(CANCELLED_MESSAGE)
+    return result
+
+
 def safe_folder_text(value: str, fallback: str) -> str:
     clean = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", " ", value or fallback)
     clean = " ".join(clean.split()).strip(".")
@@ -82,7 +103,7 @@ class DownloaderService:
 
             def before_image(self, image: Any, img_save_path: str) -> None:
                 if is_cancelled():
-                    raise DownloadCancelled("任务已取消，临时目录已保留")
+                    raise DownloadCancelled(CANCELLED_MESSAGE)
                 super().before_image(image, img_save_path)
                 update(0, Path(img_save_path).name, 0, 0)
 
@@ -95,9 +116,14 @@ class DownloaderService:
                 update(1, "下载完成，正在检查目录", 0, self.album_total)
 
         jmcomic.JmModuleConfig.disable_jm_log()
-        jmcomic.download_album(external_id, option=option, downloader=ProgressDownloader, check_exception=True)
-        if is_cancelled():
-            raise DownloadCancelled("任务已取消，临时目录已保留")
+        download_album_with_cancellation(
+            jmcomic.download_album,
+            is_cancelled,
+            external_id,
+            option=option,
+            downloader=ProgressDownloader,
+            check_exception=True,
+        )
 
         image_files = [path for path in part_dir.rglob("*") if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}]
         if not image_files:
