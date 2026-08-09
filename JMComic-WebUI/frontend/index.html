@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f7f7f5">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="JM 书库">
+  <title>JM Library · 本地漫画书库</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-wrap">
+        <div class="brand-mark">JM</div>
+        <div>
+          <div class="eyebrow">LOCAL MEDIA LIBRARY</div>
+          <h1>漫画书库</h1>
+        </div>
+      </div>
+      <nav class="main-nav" aria-label="主导航">
+        <button class="nav-link active" data-view="library">书库 <span id="library-count" class="nav-count">0</span></button>
+        <button class="nav-link" data-view="discover">随机看看</button>
+        <button class="nav-link" data-view="download">下载</button>
+        <button class="nav-link" data-view="tasks">任务中心</button>
+        <button class="nav-link" data-view="titles">名称管理</button>
+        <button class="nav-link" data-view="hidden">已隐藏</button>
+      </nav>
+      <div class="top-actions">
+        <button class="icon-btn" id="open-backup" title="备份与恢复" aria-label="备份与恢复">↥</button>
+        <button class="icon-btn" id="rescan" title="重新扫描" aria-label="重新扫描">↻</button>
+        <button class="primary-btn" id="selection-mode">选择</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="library-view" class="view-panel active-view">
+        <div class="hero-row">
+          <div>
+            <div class="eyebrow">YOUR QUIET SHELF</div>
+            <h2 id="page-title">全部漫画</h2>
+            <p id="scan-status" class="muted">正在准备书库…</p>
+          </div>
+          <div class="library-stats" id="library-stats"></div>
+        </div>
+        <div class="toolbar">
+          <label class="search-box"><span>⌕</span><input id="search" type="search" placeholder="搜索编号、名称、备注、作者或标签" autocomplete="off"><kbd>⌘ F</kbd></label>
+          <button id="mobile-filter-toggle" class="secondary-btn mobile-filter-toggle" type="button">筛选与排序</button>
+          <span id="filter-home" hidden></span>
+          <div class="tag-filter-control" id="tag-filter-control"><div id="tag-filter-chips"></div><input id="tag-filter-input" type="text" list="manual-tag-options" placeholder="筛选人工 Tag" autocomplete="off"><datalist id="manual-tag-options"></datalist></div>
+          <div class="control-group">
+            <select id="rating-filter" aria-label="评分筛选">
+              <option value="">所有评分</option><option value="0">无评分</option><option value="6">5 星+</option><option value="5">5 星</option><option value="4">4 星</option><option value="3">3 星</option><option value="2">2 星</option><option value="1">1 星</option>
+            </select>
+            <select id="issue-filter" aria-label="问题筛选">
+              <option value="">全部状态</option><option value="yes">存在问题</option><option value="ignored">已知问题</option>
+            </select>
+            <select id="sort" aria-label="排序方式">
+              <option value="recent">最近添加</option><option value="name">名称</option><option value="id">编号</option><option value="rating">评分</option><option value="size">文件大小</option><option value="pages">页数</option>
+            </select>
+          </div>
+        </div>
+        <div id="library-grid" class="library-grid" aria-live="polite"></div>
+        <div id="library-pagination" class="pagination hidden"><button id="library-prev" class="secondary-btn">上一页</button><span id="library-page-label" class="muted"></span><button id="library-next" class="secondary-btn">下一页</button></div>
+        <div id="empty-state" class="empty-state hidden"><div class="empty-orbit">○</div><h3>这里还没有漫画</h3><p>把下载器产出的漫画放入 downloads/，然后重新扫描。</p><button class="secondary-btn" id="empty-rescan">重新扫描</button></div>
+      </section>
+
+      <section id="discover-view" class="view-panel">
+        <div class="hero-row discover-hero"><div><div class="eyebrow">A SMALL DOOR TO ELSEWHERE</div><h2>随机看看</h2></div><button class="primary-btn" id="refresh-discover">换一组</button></div>
+        <div id="discover-grid" class="discover-grid"></div>
+      </section>
+
+      <section id="download-view" class="view-panel">
+        <div class="hero-row"><div><div class="eyebrow">DIRECT DOWNLOAD</div><h2>下载</h2><p class="muted">粘贴 JM 编号,空格/逗号/换行分隔,可带 JM 前缀;每本一行实时进度。</p></div></div>
+        <div class="download-input-wrap">
+          <textarea id="download-input" rows="4" placeholder="例如：350234 123456&#10;789012, jm456789"></textarea>
+          <div class="download-input-actions"><button id="download-parse" class="primary-btn">解析并加入下载</button><button id="download-clear" class="ghost-btn">清空</button></div>
+        </div>
+        <div id="download-result" class="download-list"></div>
+        <div class="detail-section"><div class="detail-label">最近下载</div><div id="download-recent-list" class="download-recent-list"></div></div>
+      </section>
+      <section id="tasks-view" class="view-panel"><div class="hero-row"><div><div class="eyebrow">BACKGROUND WORK</div><h2>任务中心</h2><p class="muted">导出、扫描和下载都在后台运行,刷新页面不会丢失状态。</p></div></div><div class="task-toolbar"><select id="task-status-filter" aria-label="任务状态筛选"><option value="">全部状态</option><option value="waiting">等待中</option><option value="running">执行中</option><option value="failed">失败</option><option value="completed">已完成</option><option value="cancelled">已取消</option></select><select id="task-kind-filter" aria-label="任务类型筛选"><option value="">全部类型</option><option value="scan">书库扫描</option><option value="download">JM 下载</option><option value="export">7z 导出</option></select><button id="clear-completed-tasks" class="secondary-btn">清理已完成</button></div><div id="tasks-list" class="tasks-list"></div></section>
+      <section id="titles-view" class="view-panel">
+        <div class="hero-row"><div><div class="eyebrow">DISPLAY TITLE WORKSHOP</div><h2>名称管理</h2><p class="muted">只修改 WebUI 显示名称；文件夹、章节目录和图片文件名不会被改动。</p></div></div>
+        <div class="title-workflow">
+          <div class="title-step"><span class="title-step-number">01</span><div><h3>导出名称 Excel</h3><p class="muted">交给外部大模型或人工填写“新显示名”。</p><button id="export-titles" class="primary-btn">导出名称 Excel</button></div></div>
+          <div class="title-step"><span class="title-step-number">02</span><div><h3>上传并预览</h3><p class="muted">必须保留 item_id 和原始列；可以排序，但不能重复 item_id。</p><label class="file-picker"><input id="title-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"><span id="title-file-label">选择处理后的 .xlsx 文件</span></label><button id="preview-title-import" class="secondary-btn" disabled>预览导入</button></div></div>
+          <div class="title-step"><span class="title-step-number">03</span><div><h3>确认修改</h3><p id="title-import-summary" class="muted">上传文件后，这里会显示更新、跳过和异常数量。</p><button id="confirm-title-import" class="primary-btn" disabled>确认导入</button></div></div>
+        </div>
+        <div id="title-import-preview" class="title-import-preview hidden"></div>
+        <div class="info-note">导入会先自动创建 WebUI 数据备份。空白“新显示名”会跳过，不会清除已有名称；重复 item_id、无法匹配项目和标题过长都会在预览中明确标记。</div>
+      </section>
+      <section id="hidden-view" class="view-panel"><div class="hero-row"><div><div class="eyebrow">OUT OF SIGHT, NOT GONE</div><h2>已隐藏</h2><p class="muted">隐藏只修改索引状态，不移动、不删除原始文件。</p></div></div><div id="hidden-grid" class="library-grid"></div></section>
+    </main>
+
+    <div id="selection-bar" class="floating-bar hidden"><div><strong id="selected-count">0</strong><span> 本页已选择</span></div><div class="bar-actions"><button class="ghost-btn" id="cancel-selection">取消</button><button class="ghost-btn" id="bulk-tag">批量标签</button><button class="primary-btn" id="export-selected">导出为 7z</button></div></div>
+    <nav class="mobile-bottom-nav" aria-label="移动端主导航">
+      <button class="nav-link active" data-view="library"><span>▦</span>书库</button>
+      <button class="nav-link" data-view="discover"><span>◇</span>随机</button>
+      <button class="nav-link" data-view="download"><span>↓</span>下载</button>
+      <button class="nav-link" data-view="tasks"><span>◷</span>任务</button>
+      <button class="nav-link" data-view="titles"><span>•••</span>更多</button>
+    </nav>
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  </div>
+
+  <dialog id="detail-dialog" class="dialog detail-dialog"><button type="button" class="dialog-close" data-close="detail-dialog" aria-label="关闭预览">×</button><div id="detail-content"></div></dialog>
+  <dialog id="backup-dialog" class="dialog compact-dialog"><button type="button" class="dialog-close" data-close="backup-dialog" aria-label="关闭备份">×</button><div class="dialog-heading"><div class="eyebrow">LIBRARY SAFETY</div><h2>备份与恢复</h2><p class="muted">备份包含备注、评分、标签、隐藏状态、任务历史和设置，不包含缩略图。</p></div><div class="backup-actions"><button id="create-backup" class="primary-btn">创建新备份</button><button id="refresh-backups" class="secondary-btn">刷新列表</button></div><div id="backups-list" class="backups-list"></div><div class="detail-section"><div class="detail-label">别名归并</div><p class="muted">将不同译名归到同一个角色、作品/IP 或主题；重新扫描时保留并应用。</p><div class="add-tag-row"><input id="alias-input" class="small-input" placeholder="别名"><input id="canonical-input" class="small-input" placeholder="规范标签"><select id="alias-kind" class="small-input"><option value="work">作品/IP</option><option value="character">角色</option><option value="topic">主题</option></select><button id="add-alias" class="secondary-btn">合并</button></div><div id="aliases-list" class="tag-editor"></div></div></dialog>
+  <dialog id="action-dialog" class="dialog action-dialog"><div class="dialog-heading"><div class="eyebrow">CONFIRM ACTION</div><h2 id="action-title">确认操作</h2><p id="action-message" class="muted"></p></div><input id="action-input" class="small-input hidden" autocomplete="off"><div class="dialog-actions"><button id="action-cancel" class="secondary-btn">取消</button><button id="action-confirm" class="primary-btn">确定</button></div></dialog>
+  <dialog id="filter-dialog" class="dialog filter-dialog"><div class="filter-dialog-head"><div><div class="eyebrow">LIBRARY FILTERS</div><h2>筛选与排序</h2></div><button id="close-filters" class="dialog-close" type="button" aria-label="关闭筛选">×</button></div><div id="mobile-filter-content"></div><button id="apply-filters" class="primary-btn filter-apply" type="button">查看结果</button></dialog>
+
+  <template id="card-template"><article class="book-card"><button class="card-select" aria-label="选择漫画">✓</button><button class="cover-button"><div class="cover-wrap"><img class="cover" loading="lazy"><span class="issue-badge hidden">!</span><span class="hidden-badge hidden">已隐藏</span></div><div class="card-meta"><div class="card-id"></div><h3 class="card-title"></h3><div class="card-source-title hidden"></div><div class="card-foot"><span class="stars"></span><span class="page-count"></span></div><div class="tag-line"></div></div></button></article></template>
+  <script type="module" src="/src/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>设备管理 · JM Library</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="auth-page admin-page">
+  <main class="auth-card admin-card">
+    <div class="eyebrow">LOCAL ADMIN ONLY</div>
+    <h1>局域网设备管理</h1>
+    <p class="muted">此页面只允许从 Mac 本机打开。</p>
+    <section class="admin-pin-panel">
+      <div><span class="auth-label">当前一次性 PIN</span><strong id="admin-pin">读取中…</strong></div>
+      <button id="regenerate-pin" class="primary-btn">生成新 PIN</button>
+    </section>
+    <section>
+      <h2 class="admin-heading">已配对设备</h2>
+      <div id="device-list" class="device-list"></div>
+    </section>
+    <a class="secondary-btn admin-home" href="/">返回书库</a>
+  </main>
+  <script type="module" src="/src/admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+project_dir="${0:A:h}"
+python="$project_dir/JMComic-Crawler-Python/.venv/bin/python"
+
+if [[ ! -x "$python" ]]; then
+  print -u2 "JM 下载器环境不存在，请重新部署。"
+  exit 1
+fi
+
+exec "$python" "$project_dir/批量下载.py" "$@"

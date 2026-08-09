@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#191a1b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>JM Reader · 正在加载</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="reader-shell">
+  <div id="reader-chrome-reveal" class="reader-chrome-reveal" aria-hidden="true"></div>
+  <header class="reader-topbar reader-chrome">
+    <div class="reader-left">
+      <a class="reader-back" href="/">← 返回书库</a>
+      <div class="reader-heading">
+        <strong id="reader-title">正在加载阅读器…</strong>
+        <span id="reader-page-count" class="reader-page-count"></span>
+      </div>
+    </div>
+    <div id="reader-item-id" class="reader-item-id" aria-label="作品编号"></div>
+    <div id="reader-help" class="reader-help">← → 切换页面 · Esc 关闭标签页</div>
+  </header>
+
+  <main class="reader-main">
+    <button id="previous-page" class="reader-nav" type="button" aria-label="上一页">&lt;</button>
+    <section id="reader-stage" class="reader-stage" aria-live="polite">
+      <div id="reader-loading" class="reader-loading">正在准备页面…</div>
+      <div id="reader-pages" class="reader-pages hidden"></div>
+      <div id="reader-error" class="reader-error hidden"></div>
+    </section>
+    <button id="next-page" class="reader-nav" type="button" aria-label="下一页">&gt;</button>
+  </main>
+
+  <aside id="thumbnail-panel" class="thumbnail-panel hidden" aria-label="页面预览">
+    <div class="thumbnail-heading"><strong>页面预览</strong><button id="close-preview" class="thumbnail-close" type="button" aria-label="关闭页面预览">×</button></div>
+    <div class="thumbnail-jump">
+      <label for="thumbnail-page-input">跳转到 <input id="thumbnail-page-input" type="number" min="1" inputmode="numeric" placeholder="1–0" aria-label="输入页码"></label>
+      <span id="thumbnail-page-range" class="thumbnail-page-range">范围 1–0</span>
+      <button id="thumbnail-page-jump" class="thumbnail-jump-button" type="button">跳转</button>
+    </div>
+    <div id="thumbnail-grid" class="thumbnail-grid"></div>
+  </aside>
+
+  <nav id="reader-toolbar" class="reader-toolbar reader-chrome" aria-label="阅读工具栏">
+    <button id="reader-layout" class="reader-tool" type="button" title="切换阅读模式">阅读模式：分页</button>
+    <button id="fit-mode" class="reader-tool" type="button" title="当前：适合界面大小">适合宽度/大小</button>
+    <button id="reading-direction" class="reader-tool" type="button" title="切换阅读方向">阅读方向：左 → 右</button>
+    <div class="reader-rating" role="group" aria-label="评分">
+      <span id="reader-rating-label" class="reader-rating-label" aria-label="评分：未评分"><span id="reader-rating-label-text">评分：未评分</span><span id="reader-rating-plus-slot" class="reader-rating-plus-slot" aria-hidden="true">+</span></span>
+      <div id="reader-rating-picker" class="reader-rating-picker" role="radiogroup" aria-label="漫画评分">
+        <button class="reader-rating-button" type="button" data-rating="1" role="radio" aria-checked="false" aria-label="1 星"><span class="reader-rating-glyph" aria-hidden="true">★</span></button>
+        <button class="reader-rating-button" type="button" data-rating="2" role="radio" aria-checked="false" aria-label="2 星"><span class="reader-rating-glyph" aria-hidden="true">★</span></button>
+        <button class="reader-rating-button" type="button" data-rating="3" role="radio" aria-checked="false" aria-label="3 星"><span class="reader-rating-glyph" aria-hidden="true">★</span></button>
+        <button class="reader-rating-button" type="button" data-rating="4" role="radio" aria-checked="false" aria-label="4 星"><span class="reader-rating-glyph" aria-hidden="true">★</span></button>
+        <button class="reader-rating-button" type="button" data-rating="5" role="radio" aria-checked="false" aria-label="5 星；双击设置 5 星+"><span class="reader-rating-glyph" aria-hidden="true">★</span></button>
+      </div>
+      <button id="reader-rating-clear" class="reader-rating-clear" type="button" aria-label="清除评分">清除</button>
+    </div>
+    <div id="book-picker-wrap" class="reader-tool-wrap hidden">
+      <button id="book-picker-button" class="reader-tool" type="button" aria-expanded="false" aria-controls="book-picker-menu">选书</button>
+      <div id="book-picker-menu" class="reader-menu" role="menu">
+        <div class="reader-menu-title">选择本册</div>
+        <div id="book-list"></div>
+      </div>
+    </div>
+    <button id="preview-button" class="reader-tool" type="button" aria-expanded="false" aria-controls="thumbnail-panel">预览</button>
+    <button id="previous-book" class="reader-tool hidden" type="button">上一话</button>
+    <button id="next-book" class="reader-tool hidden" type="button">下一话</button>
+    <span id="reader-mode-status" class="reader-mode-status">适合界面大小</span>
+  </nav>
+  <div id="reader-notice" class="reader-notice hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/src/reader.js"></script>
+</body>
+</html>

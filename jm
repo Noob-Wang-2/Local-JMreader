@@ -1,0 +1,40 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+project_dir="${0:A:h}"
+runtime_dir="$project_dir/JMComic-Crawler-Python"
+option_file="$project_dir/option.yml"
+
+export JM_DOWNLOAD_DIR="$project_dir/downloads"
+export JM_OPTION_PATH="$option_file"
+
+if [[ ! -x "$runtime_dir/.venv/bin/jmcomic" ]]; then
+  print -u2 "JM 下载器环境不存在，请重新部署。"
+  exit 1
+fi
+
+case "${1:-}" in
+  view)
+    shift
+    if [[ $# -eq 0 ]]; then
+      print -u2 "用法：./jm view 本子编号"
+      exit 2
+    fi
+    exec "$runtime_dir/.venv/bin/jmv" "$@" --option "$option_file" -y
+    ;;
+  -h|--help|help|"")
+    print "JM 下载器"
+    print ""
+    print "查看详情：./jm view 350234"
+    print "下载本子：./jm 350234"
+    print "下载多个：./jm 350234 123456"
+    print "交互批量：./批量下载"
+    print "下载章节：./jm p350235"
+    print "保存位置：$project_dir/downloads"
+    ;;
+  *)
+    mkdir -p "$JM_DOWNLOAD_DIR"
+    exec "$runtime_dir/.venv/bin/jmcomic" "$@" --option "$option_file"
+    ;;
+esac
