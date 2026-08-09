@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-import json
+import hashlib
 import ipaddress
 import hmac
+import json
 import mimetypes
 import os
 import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -21,11 +23,12 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from backend.config import ALLOWED_NETWORKS, AUTH_DIR, BACKUP_DIR, CRAWLER_PYTHON, DATA_DIR, DISCOVER_COVER_DIR, DOWNLOADS_DIR, EXPORTS_DIR, HOST, OPTION_FILE, PORT, THUMBNAIL_DIR, WEBUI_DIR, ensure_directories
 from backend.database import Database
+from backend.platform_support import reveal_command
 from backend.services.auth import AuthService, COOKIE_NAME
 from backend.services.downloader import DownloaderService, DownloadCancelled
 from backend.services.discover import OnlineDiscoverService
 from backend.services.exporter import ExportError, export_7z, find_7z
-from backend.services.scanner import Scanner, parse_root_name, utc_now
+from backend.services.scanner import ScanCancelled, Scanner, parse_root_name, utc_now
 from backend.services.thumbnails import ThumbnailService
 from backend.services.titles_xlsx import (
     MAX_DISPLAY_TITLE_LENGTH,
@@ -37,6 +40,11 @@ from backend.services.titles_xlsx import (
 
 FRONTEND_DIR = Path(__file__).resolve().parents[1] / "frontend"
 LIBRARY_PAGE_SIZE = 36
+TITLE_IMPORT_TTL_SECONDS = 30 * 60
+TITLE_IMPORT_CACHE_LIMIT = 20
+BACKUP_TABLES = ("library_items", "pages", "reading_progress", "tags", "item_tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta")
+BACKUP_REQUIRED_TABLES = frozenset(BACKUP_TABLES) - {"reading_progress"}
+BACKUP_DELETE_ORDER = ("item_tags", "reading_progress", "pages", "library_items", "tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta")
 
 
 def json_default(value: Any) -> Any:
@@ -67,11 +75,13 @@ class App:
         self.download_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jm-download")
         self.task_events: dict[str, threading.Event] = {}
         self.task_lock = threading.Lock()
+        self.maintenance_lock = threading.RLock()
         self.title_imports: dict[str, dict[str, Any]] = {}
         self.title_import_lock = threading.Lock()
         self.seed_recommendations()
         self.downloader = DownloaderService(self.db, self.incremental_scan)
         self.discover_service = OnlineDiscoverService(self.db)
+        self.recover_interrupted_tasks()
         self.start_scan()
 
     def seed_recommendations(self) -> None:
@@ -104,12 +114,14 @@ class App:
     def create_task(self, kind: str, params: dict[str, Any]) -> str:
         task_id = uuid.uuid4().hex
         now = utc_now()
-        self.db.execute(
-            "INSERT INTO tasks(id, kind, status, params_json, created_at, updated_at) VALUES (?, ?, 'waiting', ?, ?, ?)",
-            (task_id, kind, self.db.json(params), now, now),
-        )
-        self.db.commit()
-        self.task_events[task_id] = threading.Event()
+        with self.maintenance_lock:
+            self.db.execute(
+                "INSERT INTO tasks(id, kind, status, params_json, created_at, updated_at) VALUES (?, ?, 'waiting', ?, ?, ?)",
+                (task_id, kind, self.db.json(params), now, now),
+            )
+            self.db.commit()
+        with self.task_lock:
+            self.task_events[task_id] = threading.Event()
         return task_id
 
     def update_task(self, task_id: str, **fields: Any) -> None:
@@ -120,16 +132,45 @@ class App:
         self.db.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", tuple(fields.values()) + (task_id,))
         self.db.commit()
 
-    def mark_running(self, task_id: str) -> None:
-        self.update_task(task_id, status="running")
+    def mark_running(self, task_id: str) -> bool:
+        cursor = self.db.execute(
+            "UPDATE tasks SET status='running', updated_at=? WHERE id=? AND status='waiting' AND cancel_requested=0",
+            (utc_now(), task_id),
+        )
+        self.db.commit()
+        return cursor.rowcount == 1
+
+    def task_event(self, task_id: str) -> threading.Event:
+        with self.task_lock:
+            return self.task_events.setdefault(task_id, threading.Event())
+
+    def finish_task(self, task_id: str) -> None:
+        with self.task_lock:
+            self.task_events.pop(task_id, None)
+
+    def recover_interrupted_tasks(self) -> int:
+        cursor = self.db.execute(
+            "UPDATE tasks SET status='failed', error='服务已重启，任务未完成，请重试', finished_at=?, updated_at=? "
+            "WHERE status IN ('waiting', 'running')",
+            (utc_now(), utc_now()),
+        )
+        self.db.commit()
+        return cursor.rowcount
 
     def _run_scan(self, task_id: str, changed_names: set[str] | None, force: bool = False) -> None:
-        self.mark_running(task_id)
         try:
-            result = self.scanner.scan(changed_names, force=force)
+            if not self.mark_running(task_id):
+                return
+            event = self.task_event(task_id)
+            result = self.scanner.scan(changed_names, force=force, is_cancelled=event.is_set)
             self.update_task(task_id, status="completed", progress=1, current_file=f"新增 {result['added']} · 更新 {result['changed']} · 问题 {result['issues']}", finished_at=utc_now())
+        except ScanCancelled as error:
+            self.update_task(task_id, status="cancelled", error=str(error), finished_at=utc_now())
         except Exception as error:
             self.update_task(task_id, status="failed", error=str(error), finished_at=utc_now())
+        finally:
+            self.finish_task(task_id)
+            self.db.close()
 
     def start_export(self, item_ids: list[str]) -> str:
         task_id = self.create_task("export", {"item_ids": item_ids})
@@ -137,8 +178,9 @@ class App:
         return task_id
 
     def _run_export(self, task_id: str, item_ids: list[str]) -> None:
-        self.mark_running(task_id)
         try:
+            if not self.mark_running(task_id):
+                return
             rows = []
             for item_id in item_ids:
                 row = self.db.execute("SELECT id, root_relpath, title FROM library_items WHERE id = ?", (item_id,)).fetchone()
@@ -151,7 +193,7 @@ class App:
             if not rows:
                 raise ExportError("没有找到可导出的漫画")
             destination = EXPORTS_DIR / f"JM-library-{datetime.now().strftime('%Y%m%d-%H%M%S')}.7z"
-            event = self.task_events[task_id]
+            event = self.task_event(task_id)
             export_7z(rows, destination, event.is_set, lambda progress, current: self.update_task(task_id, progress=progress, current_file=current))
             self.update_task(task_id, status="completed", progress=1, artifact_path=str(destination), finished_at=utc_now())
         except ExportError as error:
@@ -159,16 +201,29 @@ class App:
             self.update_task(task_id, status=status, error=str(error), finished_at=utc_now())
         except Exception as error:
             self.update_task(task_id, status="failed", error=str(error), finished_at=utc_now())
+        finally:
+            self.finish_task(task_id)
+            self.db.close()
 
-    def start_download(self, external_id: str, title: str) -> str:
+    def start_download(self, external_id: str, title: str = "") -> str:
         task_id = self.create_task("download", {"external_id": external_id, "title": title})
         self.download_tasks.submit(self._run_download, task_id, external_id, title)
         return task_id
 
     def _run_download(self, task_id: str, external_id: str, title: str) -> None:
-        self.mark_running(task_id)
         try:
-            event = self.task_events[task_id]
+            if not self.mark_running(task_id):
+                return
+            event = self.task_event(task_id)
+            if not title:
+                try:
+                    title = self.fetch_album_title(external_id)
+                except Exception:
+                    title = ""
+                title = title or f"JM{external_id}"
+                self.update_task(task_id, params_json=self.db.json({"external_id": external_id, "title": title}), current_file=f"准备下载：{title}")
+            if event.is_set():
+                raise DownloadCancelled("任务已取消，尚未开始下载")
 
             def update(progress: float, current: str, processed: int, total: int) -> None:
                 row = self.db.execute("SELECT processed, total FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -188,9 +243,13 @@ class App:
             self.update_task(task_id, status="cancelled", error=str(error), finished_at=utc_now())
         except Exception as error:
             self.update_task(task_id, status="failed", error=str(error), finished_at=utc_now())
+        finally:
+            self.finish_task(task_id)
+            self.db.close()
 
     def cancel_task(self, task_id: str) -> bool:
-        event = self.task_events.get(task_id)
+        with self.task_lock:
+            event = self.task_events.get(task_id)
         row = self.db.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not row:
             return False
@@ -200,6 +259,50 @@ class App:
         if row["status"] == "waiting":
             self.update_task(task_id, status="cancelled", error="任务已取消", finished_at=utc_now())
         return True
+
+    def queue_download_batch(self, raw_ids: list[Any]) -> dict[str, Any]:
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise ValueError("ids 必须是非空数组")
+        if len(raw_ids) > 100:
+            raise ValueError("一次最多 100 个编号")
+        items: list[dict[str, Any]] = []
+        task_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_ids:
+            external_id = self.normalize_jm_id(raw)
+            if external_id is None:
+                items.append({"id": str(raw).strip(), "status": "invalid", "message": "编号必须是 1-8 位数字"})
+                continue
+            if external_id in seen:
+                continue
+            seen.add(external_id)
+            if not hasattr(self, "db"):
+                task_id = self.start_download(external_id, "")
+                task_ids.append(task_id)
+                items.append({"id": external_id, "status": "queued", "task_id": task_id, "title": f"JM{external_id}"})
+                continue
+            with self.maintenance_lock:
+                existing = self.find_album_dir(external_id)
+                if existing:
+                    items.append({"id": external_id, "status": "already_in_library", "message": "书库中已存在", "title": existing.name})
+                    continue
+                active_task_id = None
+                for row in self.db.execute("SELECT id, params_json FROM tasks WHERE kind='download' AND status IN ('waiting', 'running')").fetchall():
+                    try:
+                        params = json.loads(row["params_json"])
+                    except (TypeError, ValueError):
+                        continue
+                    if str(params.get("external_id", "")) == external_id:
+                        active_task_id = row["id"]
+                        break
+                if active_task_id:
+                    task_ids.append(active_task_id)
+                    items.append({"id": external_id, "status": "already_queued", "task_id": active_task_id, "title": f"JM{external_id}"})
+                    continue
+                task_id = self.start_download(external_id, "")
+            task_ids.append(task_id)
+            items.append({"id": external_id, "status": "queued", "task_id": task_id, "title": f"JM{external_id}"})
+        return {"items": items, "task_ids": task_ids}
 
     def retry_task(self, task_id: str) -> str | None:
         row = self.db.execute("SELECT kind, params_json, status FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -357,12 +460,23 @@ class App:
         summary["duplicate"] = len(duplicate_ids)
         token = uuid.uuid4().hex
         safe_filename = Path(filename.replace("\\", "/")).name or "titles.xlsx"
-        payload = {"token": token, "filename": safe_filename, "updates": updates, "summary": summary, "changes": changes, "created_at": utc_now()}
+        payload = {"token": token, "filename": safe_filename, "updates": updates, "summary": summary, "changes": changes, "created_at": utc_now(), "expires_at": time.monotonic() + TITLE_IMPORT_TTL_SECONDS}
+        self.prune_title_imports()
         with self.title_import_lock:
             self.title_imports[token] = payload
+            while len(self.title_imports) > TITLE_IMPORT_CACHE_LIMIT:
+                self.title_imports.pop(next(iter(self.title_imports)), None)
         return {"import_token": token, "filename": payload["filename"], "summary": summary, "changes": changes, "can_confirm": summary["format_errors"] == 0}
 
+    def prune_title_imports(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        with self.title_import_lock:
+            expired = [token for token, payload in self.title_imports.items() if float(payload.get("expires_at", 0)) <= current]
+            for token in expired:
+                self.title_imports.pop(token, None)
+
     def confirm_title_import(self, token: str) -> dict[str, Any]:
+        self.prune_title_imports()
         with self.title_import_lock:
             payload = self.title_imports.get(token)
         if not payload:
@@ -509,36 +623,82 @@ class App:
         }
 
     def backup(self) -> dict[str, Any]:
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         path = BACKUP_DIR / f"library-backup-{timestamp}.json"
-        tables = {table: [as_dict(row) for row in self.db.execute(f"SELECT * FROM {table}").fetchall()] for table in ("library_items", "pages", "tags", "item_tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta")}
-        payload = {"version": 1, "created_at": utc_now(), "summary": {"items": len(tables["library_items"]), "tags": len(tables["tags"]), "tasks": len(tables["tasks"])}, "tables": tables}
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=json_default), encoding="utf-8")
+        with self.db.transaction() as connection:
+            tables = {table: [as_dict(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()] for table in BACKUP_TABLES}
+        checksum_source = json.dumps(tables, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=json_default)
+        payload = {
+            "version": 2,
+            "created_at": utc_now(),
+            "summary": {"items": len(tables["library_items"]), "tags": len(tables["tags"]), "tasks": len(tables["tasks"])},
+            "checksum": hashlib.sha256(checksum_source.encode("utf-8")).hexdigest(),
+            "tables": tables,
+        }
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, default=json_default)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
         return {"path": str(path), "created_at": payload["created_at"], "summary": payload["summary"]}
 
+    def read_backup(self, path: Path) -> dict[str, Any]:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"备份文件无法读取：{error}") from error
+        if not isinstance(payload, dict) or payload.get("version") not in {1, 2}:
+            raise ValueError("备份版本无效")
+        tables = payload.get("tables")
+        if not isinstance(tables, dict) or not BACKUP_REQUIRED_TABLES.issubset(tables):
+            raise ValueError("备份缺少必要数据表")
+        for table in BACKUP_TABLES:
+            rows = tables.get(table, [])
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError(f"备份表 {table} 的数据格式无效")
+            allowed_columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()}
+            if any(not set(row).issubset(allowed_columns) for row in rows):
+                raise ValueError(f"备份表 {table} 包含未知字段")
+        if payload["version"] == 2:
+            checksum_source = json.dumps(tables, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=json_default)
+            expected = hashlib.sha256(checksum_source.encode("utf-8")).hexdigest()
+            if not hmac.compare_digest(str(payload.get("checksum", "")), expected):
+                raise ValueError("备份校验失败，文件可能不完整")
+        return payload
+
     def restore_preview(self, path: Path) -> dict[str, Any]:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = self.read_backup(path)
         return {"created_at": payload.get("created_at"), "version": payload.get("version"), "summary": payload.get("summary", {})}
 
     def restore(self, path: Path) -> dict[str, Any]:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = self.read_backup(path)
         tables = payload.get("tables", {})
-        with self.db.transaction() as connection:
-            for table in ("item_tags", "pages", "library_items", "tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta"):
-                connection.execute(f"DELETE FROM {table}")
-            for table in ("library_items", "pages", "tags", "item_tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta"):
-                rows = tables.get(table, [])
-                if not rows:
-                    continue
-                columns = list(rows[0].keys())
-                placeholders = ",".join("?" for _ in columns)
-                connection.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES ({placeholders})", [tuple(row.get(column) for column in columns) for row in rows])
-            connection.execute("DELETE FROM library_fts")
-            for row in connection.execute("SELECT id, title, source_title, display_title, root_relpath, external_id, note, author_text FROM library_items").fetchall():
-                tags = connection.execute("SELECT t.name, t.canonical_name FROM tags t JOIN item_tags it ON it.tag_id=t.id WHERE it.item_id=?", (row["id"],)).fetchall()
-                content = " ".join([row["id"], row["title"], row["source_title"] or "", row["display_title"] or "", row["root_relpath"], row["external_id"] or "", row["note"], row["author_text"]] + [f"{tag['name']} {tag['canonical_name']}" for tag in tags])
-                connection.execute("INSERT INTO library_fts(item_id, content) VALUES (?, ?)", (row["id"], content))
-        return self.restore_preview(path)
+        with self.maintenance_lock:
+            active = self.db.execute("SELECT COUNT(*) AS count FROM tasks WHERE status IN ('waiting', 'running')").fetchone()["count"]
+            if active:
+                raise ValueError("仍有后台任务运行，完成或取消后才能恢复备份")
+            with self.db.transaction() as connection:
+                for table in BACKUP_DELETE_ORDER:
+                    connection.execute(f"DELETE FROM {table}")
+                for table in BACKUP_TABLES:
+                    rows = [dict(row) for row in tables.get(table, [])]
+                    for row in rows:
+                        if table == "tasks" and row.get("status") in {"waiting", "running"}:
+                            row.update(status="failed", error="备份恢复后任务不会自动续跑，请重试", finished_at=utc_now(), updated_at=utc_now())
+                    if not rows:
+                        continue
+                    columns = list(rows[0].keys())
+                    if any(set(row) != set(columns) for row in rows):
+                        raise ValueError(f"备份表 {table} 的字段不一致")
+                    placeholders = ",".join("?" for _ in columns)
+                    connection.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES ({placeholders})", [tuple(row.get(column) for column in columns) for row in rows])
+                connection.execute("DELETE FROM library_fts")
+                for row in connection.execute("SELECT id, title, source_title, display_title, root_relpath, external_id, note, author_text FROM library_items").fetchall():
+                    tags = connection.execute("SELECT t.name, t.canonical_name FROM tags t JOIN item_tags it ON it.tag_id=t.id WHERE it.item_id=?", (row["id"],)).fetchall()
+                    content = " ".join([row["id"], row["title"], row["source_title"] or "", row["display_title"] or "", row["root_relpath"], row["external_id"] or "", row["note"], row["author_text"]] + [f"{tag['name']} {tag['canonical_name']}" for tag in tags])
+                    connection.execute("INSERT INTO library_fts(item_id, content) VALUES (?, ?)", (row["id"], content))
+        return {"created_at": payload.get("created_at"), "version": payload.get("version"), "summary": payload.get("summary", {})}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -550,6 +710,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            server = getattr(self, "server", None)
+            app = getattr(server, "app", None)
+            if app is not None:
+                app.db.close()
 
     def send_json(self, payload: Any, code: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False, default=json_default).encode("utf-8")
@@ -1077,7 +1246,7 @@ class Handler(BaseHTTPRequestHandler):
                 artifact = Path(row["artifact_path"]).resolve() if row and row["artifact_path"] else None
                 if not artifact or artifact.parent != EXPORTS_DIR.resolve() or not artifact.exists():
                     raise ValueError("找不到导出文件")
-                subprocess.Popen(["open", "-R", str(artifact)])
+                subprocess.Popen(reveal_command(artifact))
                 self.send_json({"ok": True})
                 return
         if path == "/api/tasks/cleanup":
@@ -1163,37 +1332,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/downloads/batch":
             data = self.body_json()
             raw_ids = data.get("ids")
-            if not isinstance(raw_ids, list) or not raw_ids:
-                raise ValueError("ids 必须是数组")
-            if len(raw_ids) > 200:
-                raise ValueError("一次最多 200 个编号")
-            items: list[dict[str, Any]] = []
-            pending_indices: list[tuple[int, str]] = []
-            for raw in raw_ids:
-                external_id = self.app.normalize_jm_id(raw)
-                if external_id is None:
-                    items.append({"id": str(raw).strip(), "status": "invalid", "message": "编号必须是 1-8 位数字"})
-                    continue
-                existing = self.app.find_album_dir(external_id)
-                if existing:
-                    items.append({"id": external_id, "status": "already_in_library", "message": "书库中已存在", "title": existing.name})
-                    continue
-                pending_indices.append((len(items), external_id))
-                items.append({"id": external_id, "status": "pending"})
-            if pending_indices:
-                def resolve_title(ext_id: str) -> str:
-                    try:
-                        return self.app.fetch_album_title(ext_id)
-                    except Exception:
-                        return ""
-                pending_ids = [ext_id for _, ext_id in pending_indices]
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    titles = dict(zip(pending_ids, pool.map(resolve_title, pending_ids)))
-                for index, ext_id in pending_indices:
-                    title = titles.get(ext_id) or f"JM{ext_id}"
-                    task_id = self.app.start_download(ext_id, title)
-                    items[index] = {"id": ext_id, "status": "queued", "task_id": task_id, "title": title}
-            self.send_json({"items": items})
+            self.send_json(self.app.queue_download_batch(raw_ids))
             return
         self.send_error_json("Not found", 404)
 
@@ -1301,6 +1440,7 @@ def serve() -> None:
         app.tasks.shutdown(wait=False)
         app.export_tasks.shutdown(wait=False)
         app.download_tasks.shutdown(wait=False)
+        app.db.close()
 
 
 if __name__ == "__main__":

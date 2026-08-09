@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image
 
 from backend.database import Database
-from backend.services.scanner import Scanner, parse_root_name
+from backend.services.scanner import ScanCancelled, Scanner, parse_root_name
 from backend.services.thumbnails import ThumbnailService
 
 
@@ -41,6 +41,7 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(item_after["note"], "要重读")
             self.assertEqual(item_after["rating"], 6)
             self.assertEqual(item_after["hidden"], 1)
+            database.close()
 
     def test_empty_directory_is_flagged(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -51,6 +52,27 @@ class ScannerTests(unittest.TestCase):
             scanner.scan()
             row = database.execute("SELECT issues_json FROM library_items WHERE external_id='456'").fetchone()
             self.assertIn("empty_comic", row["issues_json"])
+            database.close()
+
+    def test_scan_can_be_cancelled_while_fingerprinting_a_large_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            comic = root / "downloads" / "654 取消测试" / "(P1)-章节"
+            comic.mkdir(parents=True)
+            for index in range(4):
+                Image.new("RGB", (20, 20), (index * 20, 80, 140)).save(comic / f"{index:05}.png")
+            database = Database(root / "library.db")
+            checks = 0
+
+            def is_cancelled() -> bool:
+                nonlocal checks
+                checks += 1
+                return checks >= 3
+
+            with self.assertRaises(ScanCancelled):
+                Scanner(database, root / "downloads").scan(is_cancelled=is_cancelled)
+            self.assertIsNone(database.execute("SELECT id FROM library_items WHERE external_id='654'").fetchone())
+            database.close()
 
     def test_internal_file_change_updates_fingerprint_without_root_mtime_change(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -71,6 +93,7 @@ class ScannerTests(unittest.TestCase):
             third = scanner.scan()
             self.assertEqual(third["changed"], 1)
             self.assertTrue(database.execute("SELECT fingerprint FROM library_items WHERE external_id='789'").fetchone()["fingerprint"])
+            database.close()
 
     def test_pages_sort_by_chapter_then_page_number(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -104,6 +127,7 @@ class ScannerTests(unittest.TestCase):
                     ("(P10)-第10话", "00001.png"),
                 ],
             )
+            database.close()
 
     def test_scan_preserves_display_title_and_reading_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -133,3 +157,4 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(saved["reading_layout"], "vertical")
             self.assertEqual(saved["reading_layout_source"], "manual")
             self.assertEqual(saved["reading_layout_locked"], 1)
+            database.close()

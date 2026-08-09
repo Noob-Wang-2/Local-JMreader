@@ -222,6 +222,22 @@ class Database:
     def commit(self) -> None:
         self.connection().commit()
 
+    def close(self) -> None:
+        """Close the connection owned by the current thread.
+
+        SQLite connections are thread-local in this application.  Request and
+        worker threads must therefore close their own connection when their
+        work finishes, especially on Windows where an open handle prevents the
+        database file from being moved or removed.
+        """
+        connection = getattr(self._local, "connection", None)
+        if connection is None:
+            return
+        try:
+            connection.close()
+        finally:
+            del self._local.connection
+
     @staticmethod
     def json(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))

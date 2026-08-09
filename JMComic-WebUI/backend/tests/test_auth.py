@@ -18,6 +18,7 @@ class AuthServiceTests(unittest.TestCase):
         self.auth = AuthService(self.database, self.auth_dir)
 
     def tearDown(self) -> None:
+        self.database.close()
         self.temporary.cleanup()
 
     def set_pin(self, pin: str) -> None:

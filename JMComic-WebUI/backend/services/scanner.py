@@ -6,9 +6,9 @@ import os
 import re
 import shutil
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from backend.config import IMAGE_EXTENSIONS, METADATA_EXTENSIONS, THUMBNAIL_DIR
 from backend.database import Database
@@ -22,7 +22,11 @@ WORK_PATTERN = re.compile(r"(?:作品|系列|ip|series|原作)\s*[:：]\s*([^,�
 
 
 def utc_now() -> str:
-    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class ScanCancelled(RuntimeError):
+    pass
 
 
 def normalize_tag(value: str) -> str:
@@ -43,19 +47,26 @@ def safe_item_id(root_relpath: str, external_id: str | None) -> str:
     return f"comic:path:{digest}"
 
 
-def iter_files(root: Path) -> Iterable[Path]:
+def check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
+    if is_cancelled and is_cancelled():
+        raise ScanCancelled("任务已取消")
+
+
+def iter_files(root: Path, is_cancelled: Callable[[], bool] | None = None) -> Iterable[Path]:
     for current, dirs, files in os.walk(root):
+        check_cancelled(is_cancelled)
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for filename in sorted(files):
+            check_cancelled(is_cancelled)
             path = Path(current) / filename
             if not path.is_symlink():
                 yield path
 
 
-def directory_fingerprint(root: Path) -> str:
+def directory_fingerprint(root: Path, is_cancelled: Callable[[], bool] | None = None) -> str:
     """Return a cheap, stable fingerprint that notices changes below root."""
     digest = hashlib.sha256()
-    for path in iter_files(root):
+    for path in iter_files(root, is_cancelled):
         try:
             stat = path.stat()
         except OSError:
@@ -66,8 +77,8 @@ def directory_fingerprint(root: Path) -> str:
     return digest.hexdigest()
 
 
-def read_metadata(root: Path) -> dict[str, Any]:
-    for path in iter_files(root):
+def read_metadata(root: Path, is_cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+    for path in iter_files(root, is_cancelled):
         if path.suffix.lower() not in METADATA_EXTENSIONS:
             continue
         try:
@@ -143,7 +154,12 @@ class Scanner:
         rows = self.db.execute("SELECT alias, canonical_name, kind FROM aliases").fetchall()
         return {row["alias"]: (row["canonical_name"], row["kind"]) for row in rows}
 
-    def scan(self, changed_names: set[str] | None = None, force: bool = False) -> dict[str, int | str]:
+    def scan(
+        self,
+        changed_names: set[str] | None = None,
+        force: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> dict[str, int | str]:
         started = time.monotonic()
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         aliases = self._load_aliases()
@@ -154,20 +170,25 @@ class Scanner:
         current_relpaths: set[str] = set()
         added = changed = issues = 0
         for root in sorted(candidates, key=lambda item: item.name.casefold()):
+            if is_cancelled and is_cancelled():
+                raise ScanCancelled("任务已取消")
             relpath = root.relative_to(self.downloads_dir).as_posix()
             current_relpaths.add(relpath)
             before = self.db.execute("SELECT modified_ns, fingerprint FROM library_items WHERE root_relpath = ?", (relpath,)).fetchone()
             current_modified = root.stat().st_mtime_ns
-            current_fingerprint = directory_fingerprint(root)
+            current_fingerprint = directory_fingerprint(root, is_cancelled)
             if before and before["fingerprint"] == current_fingerprint and not force and changed_names is None:
                 continue
             is_new = before is None
-            self._scan_one(root, relpath, aliases, current_modified, current_fingerprint)
+            self._scan_one(root, relpath, aliases, current_modified, current_fingerprint, is_cancelled)
             added += int(is_new)
             changed += int(not is_new)
             row = self.db.execute("SELECT issues_json FROM library_items WHERE root_relpath = ?", (relpath,)).fetchone()
             if row and json.loads(row["issues_json"]):
                 issues += 1
+
+        if is_cancelled and is_cancelled():
+            raise ScanCancelled("任务已取消")
 
         if changed_names is None:
             placeholders = ",".join("?" for _ in current_relpaths) or "''"
@@ -180,14 +201,14 @@ class Scanner:
         self.db.commit()
         return {"added": added, "changed": changed, "issues": issues, "seconds": round(time.monotonic() - started, 3)}
 
-    def _scan_one(self, root: Path, relpath: str, aliases: dict[str, tuple[str, str]], modified_ns: int, fingerprint: str) -> None:
+    def _scan_one(self, root: Path, relpath: str, aliases: dict[str, tuple[str, str]], modified_ns: int, fingerprint: str, is_cancelled: Callable[[], bool] | None = None) -> None:
         external_id, title = parse_root_name(root.name)
         item_id = safe_item_id(relpath, external_id)
         now = utc_now()
-        metadata = read_metadata(root)
+        metadata = read_metadata(root, is_cancelled)
         author_text, auto_tags = extract_tags(title, metadata, aliases)
         pages = sorted(
-            [path for path in iter_files(root) if path.suffix.lower() in IMAGE_EXTENSIONS],
+            [path for path in iter_files(root, is_cancelled) if path.suffix.lower() in IMAGE_EXTENSIONS],
             key=lambda path: natural_path_key(path, root),
         )
         issues: list[dict[str, str]] = []
@@ -200,11 +221,12 @@ class Scanner:
             empty_chapters = [path.name for path in chapter_dirs if not any(item.parent == path for item in pages)]
             if empty_chapters:
                 issues.append({"code": "empty_chapter", "message": f"空章节：{', '.join(empty_chapters[:3])}"})
-        unsupported = [path for path in iter_files(root) if path.suffix.lower() not in IMAGE_EXTENSIONS | METADATA_EXTENSIONS]
+        unsupported = [path for path in iter_files(root, is_cancelled) if path.suffix.lower() not in IMAGE_EXTENSIONS | METADATA_EXTENSIONS]
         if unsupported:
             issues.append({"code": "unsupported_file", "message": f"存在 {len(unsupported)} 个未识别文件"})
 
         for path in pages:
+            check_cancelled(is_cancelled)
             try:
                 file_size = path.stat().st_size
                 if file_size < 128:
@@ -225,6 +247,7 @@ class Scanner:
 
         cover_relpath = pages[0].relative_to(self.downloads_dir).as_posix() if pages else None
         total_bytes = sum(path.stat().st_size for path in pages if path.exists())
+        check_cancelled(is_cancelled)
         existing = self.db.execute(
             "SELECT created_at, hidden, issue_ignored, rating, note, display_title, display_title_source, display_title_updated_at, reading_direction, spread_cover_single, reading_layout, reading_layout_source, reading_layout_locked FROM library_items WHERE id = ?",
             (item_id,),

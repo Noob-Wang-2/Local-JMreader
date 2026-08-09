@@ -9,6 +9,7 @@ reviewing the count when repairing an existing library.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 
@@ -43,12 +44,14 @@ def main() -> int:
         if path.stat().st_mode & 0o222:
             path.chmod(0o444)
             changed += 1
-    for root in sorted(downloads.iterdir(), key=lambda item: item.name.casefold()):
-        if root.is_dir() and not root.name.startswith("."):
-            for directory in sorted((path for path in root.rglob("*") if path.is_dir()), key=lambda item: len(item.parts), reverse=True):
-                directory.chmod(0o555)
-            root.chmod(0o555)
-    print(f"已修复 {changed} 个文件；正式媒体目录已设为只读。")
+    if os.name != "nt":
+        for root in sorted(downloads.iterdir(), key=lambda item: item.name.casefold()):
+            if root.is_dir() and not root.name.startswith("."):
+                for directory in sorted((path for path in root.rglob("*") if path.is_dir()), key=lambda item: len(item.parts), reverse=True):
+                    directory.chmod(0o555)
+                root.chmod(0o555)
+    detail = "文件已设为只读；Windows 目录本身仍可写" if os.name == "nt" else "正式媒体目录已设为只读"
+    print(f"已修复 {changed} 个文件；{detail}。")
     return 0
 
 

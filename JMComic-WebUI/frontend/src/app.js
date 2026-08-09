@@ -1,3 +1,5 @@
+import { createExclusivePoller } from './polling.mjs';
+
 const DEFAULT_LIBRARY_PAGE_SIZE = 36;
 const LIBRARY_PAGE_MIN = 12;
 const LIBRARY_PAGE_MAX = 60;
@@ -27,6 +29,8 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 let csrfToken = null;
+let taskPoller;
+let scanPoller;
 
 async function ensureCsrf() {
   if (csrfToken) return csrfToken;
@@ -115,16 +119,18 @@ function tagsMarkup(tags = [], limit = 3) {
 
 function showView(view) {
   state.view = view;
+  taskPoller?.stop();
+  scanPoller?.stop();
   const canSelect = view === 'library' || view === 'hidden';
   $('#selection-mode').classList.toggle('hidden', !canSelect);
   if (!canSelect && state.selectionMode) exitSelection();
   $$('.nav-link').forEach((button) => button.classList.toggle('active', button.dataset.view === view));
   $$('.view-panel').forEach((panel) => panel.classList.toggle('active-view', panel.id === `${view}-view`));
-  if (view === 'library') loadLibrary();
+  if (view === 'library') { loadLibrary(); void scanPoller?.start(); }
   if (view === 'hidden') loadHidden();
   if (view === 'discover') loadDiscover();
   if (view === 'download') loadDownload();
-  if (view === 'tasks') loadTasks();
+  if (view === 'tasks') void taskPoller?.start();
 }
 
 function renderStats(result) {
@@ -506,26 +512,28 @@ function renderDiscover() {
 }
 
 async function loadTasks() {
+  if (state.view !== 'tasks') return false;
   try {
     const params = new URLSearchParams({ status: $('#task-status-filter').value, kind: $('#task-kind-filter').value });
     const result = await api(`/api/tasks?${params}`);
+    if (state.view !== 'tasks') return false;
     renderTasks(result.tasks);
-    if (result.tasks.some((task) => ['waiting', 'running'].includes(task.status))) setTimeout(loadTasks, 1800);
-  } catch (error) { toast(error.message, true); }
+    return state.view === 'tasks' && result.tasks.some((task) => ['waiting', 'running'].includes(task.status)) ? 1800 : false;
+  } catch (error) { toast(error.message, true); return state.view === 'tasks' ? 4000 : false; }
 }
 
 function taskLabel(task) { return ({ scan: '书库扫描', export: '7z 导出', download: 'JM 下载' }[task.kind] || task.kind); }
 function taskStatus(task) { return ({ waiting: '等待中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' }[task.status] || task.status); }
 function formatDateTime(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false }); }
 function renderTasks(tasks) {
-  $('#tasks-list').innerHTML = tasks.map((task) => { const progress = Math.max(0, Math.min(1, Number(task.progress) || 0)); return `<article class="task-row"><div><div class="task-kind">${taskLabel(task)} · ${taskStatus(task)}</div><div class="task-time">${esc(formatDateTime(task.created_at))}</div></div><div><div class="progress-track"><div class="progress-value" style="width:${Math.round(progress * 100)}%"></div></div><div class="task-current">${esc(task.current_file || task.error || '等待开始')}</div>${task.error ? `<div class="task-error">${esc(task.error)}</div>` : ''}</div><div class="task-actions">${['waiting', 'running'].includes(task.status) ? `<button class="ghost-btn task-cancel" data-id="${task.id}">取消</button>` : ''}${['failed', 'cancelled'].includes(task.status) ? `<button class="ghost-btn task-retry" data-id="${task.id}">重试</button>` : ''}${task.status === 'completed' && task.artifact_path ? `<a class="secondary-btn task-download" href="/api/tasks/${task.id}/artifact" download>下载到此设备</a><button class="secondary-btn task-reveal mac-only-action" data-id="${task.id}">在 Mac Finder 中显示</button>` : ''}</div></article>`; }).join('') || '<div class="empty-state"><h3>还没有后台任务</h3><p>扫描、下载或导出后，任务会出现在这里。</p></div>';
+  $('#tasks-list').innerHTML = tasks.map((task) => { const progress = Math.max(0, Math.min(1, Number(task.progress) || 0)); return `<article class="task-row"><div><div class="task-kind">${taskLabel(task)} · ${taskStatus(task)}</div><div class="task-time">${esc(formatDateTime(task.created_at))}</div></div><div><div class="progress-track"><div class="progress-value" style="width:${Math.round(progress * 100)}%"></div></div><div class="task-current">${esc(task.current_file || task.error || '等待开始')}</div>${task.error ? `<div class="task-error">${esc(task.error)}</div>` : ''}</div><div class="task-actions">${['waiting', 'running'].includes(task.status) ? `<button class="ghost-btn task-cancel" data-id="${task.id}">取消</button>` : ''}${['failed', 'cancelled'].includes(task.status) ? `<button class="ghost-btn task-retry" data-id="${task.id}">重试</button>` : ''}${task.status === 'completed' && task.artifact_path ? `<a class="secondary-btn task-download" href="/api/tasks/${task.id}/artifact" download>下载到此设备</a><button class="secondary-btn task-reveal mac-only-action" data-id="${task.id}">在文件管理器中显示</button>` : ''}</div></article>`; }).join('') || '<div class="empty-state"><h3>还没有后台任务</h3><p>扫描、下载或导出后，任务会出现在这里。</p></div>';
   $$('.task-cancel').forEach((button) => button.onclick = () => taskAction(button.dataset.id, 'cancel'));
   $$('.task-retry').forEach((button) => button.onclick = () => taskAction(button.dataset.id, 'retry'));
   $$('.task-reveal').forEach((button) => button.onclick = () => taskAction(button.dataset.id, 'reveal'));
 }
 
 async function taskAction(id, action) {
-  try { await api(`/api/tasks/${id}/${action}`, { method: 'POST' }); toast(action === 'cancel' ? '任务已请求取消' : action === 'retry' ? '已重新加入任务队列' : '已打开 Finder'); loadTasks(); } catch (error) { toast(error.message, true); }
+  try { await api(`/api/tasks/${id}/${action}`, { method: 'POST' }); toast(action === 'cancel' ? '任务已请求取消' : action === 'retry' ? '已重新加入任务队列' : '已在文件管理器中定位'); if (state.view === 'tasks') void taskPoller.start(); } catch (error) { toast(error.message, true); }
 }
 
 async function exportSelected() {
@@ -632,9 +640,13 @@ async function loadScanStatus() {
   try {
     const result = await api('/api/scan/status');
     $('#scan-status').textContent = result.task ? '扫描进行中 · 可继续浏览已有内容' : result.last_scan_at ? `最近扫描：${result.last_scan_at}` : '等待首次扫描';
-    if (result.task) setTimeout(loadScanStatus, 1800); else if (!state.items.length) loadLibrary();
-  } catch (error) { $('#scan-status').textContent = '扫描状态暂时不可用'; }
+    if (!result.task && !state.items.length) loadLibrary();
+    return state.view === 'library' ? (result.task ? 1800 : 6000) : false;
+  } catch (error) { $('#scan-status').textContent = '扫描状态暂时不可用'; return state.view === 'library' ? 6000 : false; }
 }
+
+taskPoller = createExclusivePoller(loadTasks);
+scanPoller = createExclusivePoller(loadScanStatus);
 
 document.addEventListener('click', (event) => {
   const nav = event.target.closest('.nav-link');
@@ -644,7 +656,7 @@ $('#selection-mode').onclick = () => state.selectionMode ? exitSelection() : ent
 $('#cancel-selection').onclick = exitSelection;
 $('#export-selected').onclick = exportSelected;
 $('#bulk-tag').onclick = bulkTagSelected;
-$('#rescan').onclick = async () => { try { await api('/api/scan', { method: 'POST' }); toast('扫描任务已加入任务中心'); loadScanStatus(); } catch (error) { toast(error.message, true); } };
+$('#rescan').onclick = async () => { try { await api('/api/scan', { method: 'POST' }); toast('扫描任务已加入任务中心'); if (state.view === 'library') void scanPoller.start(); } catch (error) { toast(error.message, true); } };
 $('#empty-rescan').onclick = $('#rescan').onclick;
 $('#refresh-discover').onclick = loadDiscover;
 $('#download-parse').onclick = parseAndDownload;
@@ -659,9 +671,9 @@ $('#issue-filter').onchange = () => { state.libraryPage = 0; loadLibrary(); };
 $('#sort').onchange = () => { state.libraryPage = 0; loadLibrary(); };
 $('#library-prev').onclick = () => { if (state.libraryPage > 0) { state.libraryPage -= 1; loadLibrary(); } };
 $('#library-next').onclick = () => { if (state.libraryPage < state.libraryPages - 1) { state.libraryPage += 1; loadLibrary(); } };
-$('#task-status-filter').onchange = loadTasks;
-$('#task-kind-filter').onchange = loadTasks;
-$('#clear-completed-tasks').onclick = async () => { try { const result = await api('/api/tasks/cleanup', { method: 'POST', body: JSON.stringify({ kind: $('#task-kind-filter').value }) }); toast(`已清理 ${result.removed} 条已完成任务`); loadTasks(); } catch (error) { toast(error.message, true); } };
+$('#task-status-filter').onchange = () => void taskPoller.start();
+$('#task-kind-filter').onchange = () => void taskPoller.start();
+$('#clear-completed-tasks').onclick = async () => { try { const result = await api('/api/tasks/cleanup', { method: 'POST', body: JSON.stringify({ kind: $('#task-kind-filter').value }) }); toast(`已清理 ${result.removed} 条已完成任务`); void taskPoller.start(); } catch (error) { toast(error.message, true); } };
 $('#export-titles').onclick = () => { window.location.href = '/api/library/titles/export'; toast('名称 Excel 已开始下载'); };
 $('#title-file').onchange = () => { const file = $('#title-file').files?.[0]; $('#title-file-label').textContent = file ? file.name : '选择处理后的 .xlsx 文件'; $('#preview-title-import').disabled = !file; state.titleImportToken = null; $('#confirm-title-import').disabled = true; };
 $('#preview-title-import').onclick = previewTitleImport;
@@ -734,5 +746,4 @@ document.addEventListener('keydown', (event) => {
 renderTagFilters();
 loadManualTags();
 loadLibrary();
-loadScanStatus();
-setInterval(() => { if (state.view === 'library') loadScanStatus(); }, 6000);
+void scanPoller.start();

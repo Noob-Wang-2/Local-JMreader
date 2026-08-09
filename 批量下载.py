@@ -52,8 +52,12 @@ def validate_images(root: Path) -> list[Path]:
 
 def set_read_only(root: Path) -> None:
     for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
-        path.chmod(0o555 if path.is_dir() else 0o444)
-    root.chmod(0o555)
+        if path.is_file():
+            path.chmod(0o444)
+        elif os.name != "nt":
+            path.chmod(0o555)
+    if os.name != "nt":
+        root.chmod(0o555)
 
 
 def notify_webui(changed_name: str) -> None:
