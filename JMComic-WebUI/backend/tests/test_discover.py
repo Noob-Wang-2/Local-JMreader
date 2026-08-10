@@ -42,4 +42,5 @@ class DiscoverTests(unittest.TestCase):
             self.assertEqual(database.execute("SELECT COUNT(*) FROM library_items").fetchone()[0], 0)
             self.assertEqual(database.execute("SELECT COUNT(*) FROM recommendations").fetchone()[0], 3)
             self.assertEqual(len(list(service.cover_dir.glob("*.jpg"))), 3)
+            database.close()
 

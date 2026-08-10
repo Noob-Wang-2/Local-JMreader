@@ -14,12 +14,22 @@ class ExportError(RuntimeError):
     pass
 
 
-def find_7z() -> str | None:
-    for command in ("7z", "7zz"):
+def find_7z(os_name: str | None = None) -> str | None:
+    current_os = os_name or os.name
+    commands = ("7z.exe", "7zz.exe", "7z", "7zz") if current_os == "nt" else ("7z", "7zz")
+    for command in commands:
         found = shutil.which(command)
         if found:
             return found
-    for candidate in (WEBUI_DIR / "bin/7zz", Path("/opt/homebrew/bin/7zz"), Path("/usr/local/bin/7zz")):
+    candidates = (
+        (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip" / "7z.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "7-Zip" / "7z.exe",
+        )
+        if current_os == "nt"
+        else (WEBUI_DIR / "bin/7zz", Path("/opt/homebrew/bin/7zz"), Path("/usr/local/bin/7zz"))
+    )
+    for candidate in candidates:
         if Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None

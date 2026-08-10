@@ -12,6 +12,16 @@
 
 然后打开 <http://127.0.0.1:8765>。启动脚本默认使用已有的 `JMComic-Crawler-Python/.venv/bin/python`，因为它包含 Pillow 和 `jmcomic` 运行时。
 
+Windows 可双击项目根目录的 `启动WebUI-Windows.cmd`，或在 PowerShell 中运行：
+
+```powershell
+.\JMComic-WebUI\start-windows.ps1
+```
+
+Windows 默认使用 `JMComic-Crawler-Python\.venv\Scripts\python.exe`。设置
+`$env:JM_WEBUI_PORT=8766` 后启动可更换端口。7z 导出会查找 `7z.exe`/`7zz.exe`
+以及 7-Zip 默认安装目录；仓库中的 `bin/7zz` 是 macOS 程序，不会在 Windows 上执行。
+
 可通过环境变量调整监听端口或 Python：
 
 ```bash
@@ -43,15 +53,15 @@ JM_WEBUI_PYTHON=/path/to/python ./JMComic-WebUI/start.sh
 ## 已实现边界
 
 - 启动扫描 `downloads/`，忽略 `.incoming/`，缩略图写入 `data/thumbnails/`。
-- 增量扫描按目录内部文件指纹工作；详情页可强制重新检查单本。下载完成后从 `.part` 临时目录验证、原子改名进入正式书库，并把文件设为只读。
+- 增量扫描按目录内部文件指纹工作；详情页可强制重新检查单本。下载完成后从 `.part` 临时目录验证、原子改名进入正式书库，并把媒体文件设为只读。POSIX 系统同时收紧目录权限；Windows 的 `chmod` 不能锁定目录本身，因此不把目录描述为不可写。
 - 封面墙按 5/4/3/2 列响应式断点展示，封面懒加载并使用独立缩略图缓存；超过 36 本自动分页，统计由后端聚合。
 - 阅读器在新标签页打开，优先适合界面大小，空间允许时双页显示；标题栏和工具栏自动隐藏，支持适合宽度/大小、JM545789 分册选择、页面缩略图和左右方向键。
 - 选择模式支持普通点击、Command/Control 点击、Shift 连选、Command/Control+A、Esc 退出。
-- 7z 导出使用普通压缩等级 `-mx=5`，任务可取消、失败重试、查看历史和在 Finder 中显示。
+- 7z 导出使用普通压缩等级 `-mx=5`，任务可取消、失败重试、查看历史和在系统文件管理器中显示。
 - 备注、整数评分 1–6（6 为 5 星+）、自动标签和人工锁定标签写入 SQLite，并进入全文索引数据。
 - 隐藏只改数据库状态；主页没有删除入口。下载失败的 `.part` 目录会保留供继续处理或人工检查。
 - 损坏、空章节、空漫画、未支持文件和异常文件大小只标记，不自动修复、重下或删除。
-- 备份/恢复包含书库数据、标签别名、任务历史、隐藏和设置；不包含缩略图。
+- 备份/恢复包含书库数据、阅读进度、标签别名、任务历史、隐藏和设置；写入前校验且使用原子文件替换，不包含缩略图。
 - 随机看看每次生成 3 个 `1–1500000` 的 JM 编号，通过已部署的 JM 客户端在线查询本子详情并把封面缓存到 `data/discover_covers/`；不会从本地书库生成候选。无效编号会跳过，短时间内已展示或标记不推荐的编号会避开。
 - 任务中心支持按状态/类型筛选、取消、失败重试和清理已完成记录；时间显示为本地时间，进度前后端均限制在 0–100%。
 - 批量下载脚本也使用 `.incoming/*.part`、图片验证、只读权限、原子入库和 WebUI 增量扫描通知；现有正式库的权限可先用 `python3 JMComic-WebUI/scripts/repair-library-readonly.py` 预览，再由用户明确加 `--apply` 修复。
@@ -67,10 +77,11 @@ JMComic-WebUI/
 ├── frontend/                # 无 CDN 的原生 HTML/CSS/JS
 ├── data/                    # library.db、缩略图、备份和候选池
 ├── docs/                    # 设计、架构、数据模型和媒体扩展文档
+├── start-windows.ps1        # Windows PowerShell 本机入口
 ├── start.sh                 # 仅本机入口
 └── start-lan.sh             # 受保护的家庭局域网入口
 ```
 
 ## 安全约束
 
-所有漫画媒体接口只接受数据库中的漫画项 ID 和页码，再把相对路径解析到允许的 `downloads/` 根目录内；不会把任意本地路径直接当作 URL。正式书库只读，Web UI 默认只绑定本机。
+所有漫画媒体接口只接受数据库中的漫画项 ID 和页码，再把相对路径解析到允许的 `downloads/` 根目录内；不会把任意本地路径直接当作 URL。正式媒体文件设为只读，Web UI 默认只绑定本机。

@@ -30,6 +30,31 @@ python3.11 -m venv .venv
 当前本地验证使用的上游提交为 `e3c7e40`。下载选项保存在根目录
 `option.yml`，运行时下载路径由项目入口动态设置。
 
+### Windows 本机部署
+
+在 PowerShell 中进入项目根目录，执行：
+
+```powershell
+git clone https://github.com/hect0x7/JMComic-Crawler-Python.git
+git -C JMComic-Crawler-Python checkout e3c7e40
+py -3.12 -m venv JMComic-Crawler-Python\.venv
+.\JMComic-Crawler-Python\.venv\Scripts\python.exe -m pip install -e .\JMComic-Crawler-Python
+```
+
+安装完成后双击根目录的 `启动WebUI-Windows.cmd`，浏览器会打开
+<http://127.0.0.1:8765>。启动窗口需要保持打开；在窗口中按 `Ctrl+C` 即可停止服务。
+
+需要 7z 导出时请安装 [7-Zip](https://www.7-zip.org/)；程序会查找 PATH 以及默认安装目录中的
+`7z.exe`，不会在 Windows 上误用仓库内的 macOS `7zz`。自定义端口可先设置
+`$env:JM_WEBUI_PORT=8766`，再运行启动脚本。批量下载可直接执行：
+
+```powershell
+.\JMComic-Crawler-Python\.venv\Scripts\python.exe .\批量下载.py
+```
+
+开发者可运行 `powershell -File .\JMComic-WebUI\scripts\run-tests-windows.ps1` 执行后端、
+前端与启动器回归测试。
+
 ## 不进入 Git 的本地内容
 
 - `downloads/`：正式书库及 `.incoming/*.part` 未完成下载。
@@ -37,5 +62,5 @@ python3.11 -m venv .venv
 - `exports/`、`outputs/`、`.work/`：导出及临时处理结果。
 - `JMComic-Crawler-Python/`：独立上游仓库与 `.venv`。
 
-Git 忽略这些目录只会阻止上传，不会删除本机文件。请另外使用 Time Machine 或其他方式
+Git 忽略这些目录只会阻止上传，不会删除本机文件。请另外使用系统备份或其他方式
 备份本地书库，并且只下载和保存你有权使用的内容。

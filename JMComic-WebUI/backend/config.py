@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from backend.platform_support import venv_python_path
+
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 ROOT_DIR = PROJECT_DIR.parent
@@ -17,7 +19,7 @@ BACKUP_DIR = DATA_DIR / "backups"
 EXPORTS_DIR = Path(os.getenv("JM_WEBUI_EXPORTS_DIR", str(PROJECT_DIR / "exports"))).expanduser().resolve()
 OPTION_FILE = PROJECT_DIR / "option.yml"
 CRAWLER_DIR = PROJECT_DIR / "JMComic-Crawler-Python"
-CRAWLER_PYTHON = Path(os.getenv("JM_WEBUI_PYTHON", str(CRAWLER_DIR / ".venv/bin/python")))
+CRAWLER_PYTHON = Path(os.getenv("JM_WEBUI_PYTHON", str(venv_python_path(CRAWLER_DIR))))
 
 HOST = os.getenv("JM_WEBUI_HOST", "127.0.0.1")
 PORT = int(os.getenv("JM_WEBUI_PORT", "8765"))

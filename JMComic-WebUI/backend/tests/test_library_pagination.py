@@ -42,12 +42,14 @@ class LibraryPaginationTests(unittest.TestCase):
                 first = app.list_library({"view": ["library"], "page": ["0"], "limit": [str(requested)]})
                 self.assertEqual(first["limit"], requested)
                 self.assertEqual(len(first["items"]), requested)
+            app.db.close()
 
     def test_new_database_defaults_to_right_to_left_reading(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             database = Database(Path(temp) / "library.db")
             row = database.execute("SELECT value FROM meta WHERE key='default_reading_direction'").fetchone()
             self.assertEqual(row["value"], "rtl")
+            database.close()
 
     def test_schema_three_database_migrates_to_layout_and_progress_schema(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -69,6 +71,7 @@ class LibraryPaginationTests(unittest.TestCase):
             self.assertTrue({"reading_layout", "reading_layout_source", "reading_layout_locked"}.issubset(columns))
             self.assertIsNotNone(database.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='reading_progress'").fetchone())
             self.assertEqual(database.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"], "5")
+            database.close()
 
     def test_layout_defaults_and_progress_cascade(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -82,6 +85,7 @@ class LibraryPaginationTests(unittest.TestCase):
             database.execute("DELETE FROM library_items WHERE id='comic:progress'")
             database.commit()
             self.assertIsNone(database.execute("SELECT * FROM reading_progress WHERE item_id='comic:progress'").fetchone())
+            database.close()
 
 
 if __name__ == "__main__":

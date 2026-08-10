@@ -21,13 +21,16 @@ def safe_folder_text(value: str, fallback: str) -> str:
     return clean[:160] or fallback
 
 
-def set_read_only(root: Path) -> None:
+def set_read_only(root: Path, os_name: str | None = None) -> None:
+    current_os = os_name or os.name
     for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if path.is_dir():
-            path.chmod(0o555)
+            if current_os != "nt":
+                path.chmod(0o555)
         else:
             path.chmod(0o444)
-    root.chmod(0o555)
+    if current_os != "nt":
+        root.chmod(0o555)
 
 
 class DownloaderService:
