@@ -27,14 +27,25 @@ case "${1:-}" in
     print "JM 下载器"
     print ""
     print "查看详情：./jm view 350234"
-    print "下载本子：./jm 350234"
-    print "下载多个：./jm 350234 123456"
+    print "下载本子：./jm 350234（转入受控批量下载）"
+    print "下载多个：./jm 350234 123456（转入受控批量下载）"
     print "交互批量：./批量下载"
     print "下载章节：./jm p350235"
     print "保存位置：$project_dir/downloads"
     ;;
   *)
-    mkdir -p "$JM_DOWNLOAD_DIR"
-    exec "$runtime_dir/.venv/bin/jmcomic" "$@" --option "$option_file"
+    if (( $# > 0 )); then
+      for argument in "$@"; do
+        normalized="${argument#JM}"
+        normalized="${normalized#jm}"
+        if [[ ! "$normalized" =~ '^[0-9]+$' ]]; then
+          print -u2 "普通下载必须通过 ./批量下载 进入受控临时目录；仅支持 ./jm view 查看详情。"
+          exit 2
+        fi
+      done
+      exec "$project_dir/批量下载" "$@"
+    fi
+    print -u2 "请提供 JM 编号，或使用 ./jm view 编号 查看详情。"
+    exit 2
     ;;
 esac

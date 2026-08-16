@@ -17,6 +17,13 @@ from backend.services.scanner import utc_now
 
 COOKIE_NAME = "jm_device"
 MAX_PAIR_FAILURES = 5
+DEFAULT_MAX_DEVICES = 2
+MIN_MAX_DEVICES = 1
+MAX_MAX_DEVICES = 20
+
+
+class DeviceCapacityError(RuntimeError):
+    """The configured number of active paired devices has been reached."""
 
 
 @dataclass
@@ -69,6 +76,8 @@ class AuthService:
 
     def ensure_pin(self) -> str | None:
         with self._lock:
+            if not self.capacity_available():
+                return None
             try:
                 data = json.loads(self.pin_path.read_text(encoding="utf-8"))
                 pin = str(data.get("pin", ""))
@@ -82,6 +91,8 @@ class AuthService:
 
     def regenerate_pin(self) -> str:
         with self._lock:
+            if not self.capacity_available():
+                raise DeviceCapacityError("已达到配对设备上限，请先撤销设备或提高上限")
             pin = f"{secrets.randbelow(10000):04d}"
             payload = json.dumps({"pin": pin, "created_at": utc_now()}, ensure_ascii=False).encode("utf-8")
             self._atomic_private_write(self.pin_path, payload)
@@ -91,6 +102,8 @@ class AuthService:
 
     def current_pin(self) -> str | None:
         with self._lock:
+            if not self.capacity_available():
+                return None
             try:
                 value = str(json.loads(self.pin_path.read_text(encoding="utf-8")).get("pin", ""))
             except (FileNotFoundError, OSError, ValueError):
@@ -106,9 +119,46 @@ class AuthService:
     def local_csrf(self) -> str:
         return hmac.new(self.secret, b"csrf:loopback", hashlib.sha256).hexdigest()
 
+    def max_devices(self) -> int:
+        row = self.db.execute("SELECT value FROM meta WHERE key = 'max_paired_devices'").fetchone()
+        try:
+            value = int(row["value"]) if row else DEFAULT_MAX_DEVICES
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_DEVICES
+        return value if MIN_MAX_DEVICES <= value <= MAX_MAX_DEVICES else DEFAULT_MAX_DEVICES
+
+    def active_device_count(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) AS count FROM paired_devices WHERE revoked_at IS NULL").fetchone()
+        return int(row["count"] if row else 0)
+
+    def capacity_available(self) -> bool:
+        return self.active_device_count() < self.max_devices()
+
+    def set_max_devices(self, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("设备上限必须是 1–20 的整数")
+        if not MIN_MAX_DEVICES <= value <= MAX_MAX_DEVICES:
+            raise ValueError("设备上限必须在 1–20 之间")
+        with self._lock:
+            active = self.active_device_count()
+            if value < active:
+                raise DeviceCapacityError(f"当前有 {active} 台有效设备，请先撤销多余设备")
+            self.db.execute(
+                "INSERT INTO meta(key, value) VALUES('max_paired_devices', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(value),),
+            )
+            self.db.commit()
+            if active >= value:
+                self._atomic_private_write(self.closed_path, b"capacity\n")
+                self.pin_path.unlink(missing_ok=True)
+            return value
+
     def pair(self, client_ip: str, pin: str, device_name: str) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
+            if not self.capacity_available():
+                raise DeviceCapacityError("已达到配对设备上限，请在 Mac 上调整后重试")
             limit = self._limits.setdefault(client_ip, PairLimit())
             if limit.blocked_until > now:
                 wait = max(1, int(limit.blocked_until - now + 0.999))
@@ -136,8 +186,8 @@ class AuthService:
             self.pin_path.unlink(missing_ok=True)
             try:
                 self.db.execute(
-                    "INSERT INTO paired_devices(device_id, device_name, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-                    (device_id, safe_name, self._digest(token), timestamp, timestamp),
+                    "INSERT INTO paired_devices(device_id, device_name, token_hash, pairing_code, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (device_id, safe_name, self._digest(token), pin, timestamp, timestamp),
                 )
                 self.db.commit()
             except Exception:
@@ -168,7 +218,7 @@ class AuthService:
 
     def list_devices(self) -> list[dict[str, Any]]:
         rows = self.db.execute(
-            "SELECT device_id, device_name, created_at, last_seen_at, revoked_at FROM paired_devices ORDER BY created_at DESC"
+            "SELECT device_id, device_name, pairing_code, created_at, last_seen_at, revoked_at FROM paired_devices ORDER BY created_at DESC"
         ).fetchall()
         return [dict(row) for row in rows]
 

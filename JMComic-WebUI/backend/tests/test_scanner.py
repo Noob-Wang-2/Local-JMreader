@@ -16,6 +16,24 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(parse_root_name("1426472 漫画名称"), ("1426472", "漫画名称"))
         self.assertEqual(parse_root_name("not-a-jm-folder"), (None, "not-a-jm-folder"))
 
+    def test_new_comic_is_inserted_with_extended_library_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            comic = root / "downloads" / "255001 扫描回归测试" / "(P1)-章节"
+            comic.mkdir(parents=True)
+            Image.new("RGB", (40, 60), (30, 90, 150)).save(comic / "00001.png")
+            database = Database(root / "library.db")
+
+            result = Scanner(database, root / "downloads").scan()
+
+            item = database.execute(
+                "SELECT source_title, cover_source, missing_count, page_count FROM library_items WHERE external_id='255001'"
+            ).fetchone()
+            self.assertEqual(result["added"], 1)
+            self.assertIsNotNone(item)
+            self.assertEqual((item["source_title"], item["cover_source"], item["missing_count"], item["page_count"]), ("扫描回归测试", "auto", 0, 1))
+            database.close()
+
     def test_scan_preserves_manual_state_and_builds_thumbnail(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -41,6 +59,55 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(item_after["note"], "要重读")
             self.assertEqual(item_after["rating"], 6)
             self.assertEqual(item_after["hidden"], 1)
+            database.close()
+
+    def test_full_scan_marks_missing_without_deleting_manual_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            downloads = root / "downloads"
+            comic = downloads / "246 保留记录" / "(P1)-章节"
+            comic.mkdir(parents=True)
+            Image.new("RGB", (40, 60), (220, 80, 70)).save(comic / "00001.png")
+            database = Database(root / "library.db")
+            scanner = Scanner(database, downloads)
+            scanner.scan()
+            item = database.execute("SELECT id FROM library_items WHERE external_id='246'").fetchone()
+            database.execute("UPDATE library_items SET note='手工备注', rating=5, hidden=1 WHERE id=?", (item["id"],))
+            database.commit()
+
+            import shutil
+
+            shutil.rmtree(downloads / "246 保留记录")
+            scanner.scan()
+            missing = database.execute("SELECT note, rating, hidden, missing_count FROM library_items WHERE id=?", (item["id"],)).fetchone()
+            self.assertEqual((missing["note"], missing["rating"], missing["hidden"]), ("手工备注", 5, 1))
+            self.assertEqual(missing["missing_count"], 1)
+
+            comic.mkdir(parents=True)
+            Image.new("RGB", (40, 60), (40, 120, 180)).save(comic / "00001.png")
+            scanner.scan()
+            restored = database.execute("SELECT missing_count, missing_at FROM library_items WHERE id=?", (item["id"],)).fetchone()
+            self.assertEqual(restored["missing_count"], 0)
+            self.assertIsNone(restored["missing_at"])
+            database.close()
+
+    def test_duplicate_external_id_gets_separate_item_and_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            downloads = root / "downloads"
+            for title, color in (("首次目录", (220, 80, 70)), ("重复目录", (40, 120, 180))):
+                chapter = downloads / f"357 {title}" / "(P1)-章节"
+                chapter.mkdir(parents=True)
+                Image.new("RGB", (40, 60), color).save(chapter / "00001.png")
+            database = Database(root / "library.db")
+
+            Scanner(database, downloads).scan()
+
+            rows = database.execute("SELECT id, root_relpath, issues_json FROM library_items ORDER BY root_relpath").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["id"], "comic:357")
+            self.assertNotEqual(rows[1]["id"], "comic:357")
+            self.assertIn("duplicate_external_id", rows[1]["issues_json"])
             database.close()
 
     def test_empty_directory_is_flagged(self) -> None:

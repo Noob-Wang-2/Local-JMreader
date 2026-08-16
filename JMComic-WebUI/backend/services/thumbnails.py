@@ -22,8 +22,16 @@ class ThumbnailService:
         except ImportError:
             self._pil = None
 
-    def cache_path(self, item_id: str, modified_ns: int) -> Path:
-        digest = hashlib.sha256(f"{item_id}:{modified_ns}".encode("utf-8")).hexdigest()[:24]
+    @staticmethod
+    def source_version(source: Path) -> str:
+        digest = hashlib.sha256()
+        with source.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()[:24]
+
+    def cache_path(self, item_id: str, version: str | int) -> Path:
+        digest = hashlib.sha256(f"{item_id}:{version}".encode("utf-8")).hexdigest()[:24]
         return self.cache_dir / f"{digest}.jpg"
 
     def validate_image(self, path: Path) -> None:
@@ -34,8 +42,8 @@ class ThumbnailService:
         with self._pil.open(path) as image:
             image.verify()
 
-    def ensure_thumbnail(self, item_id: str, source: Path, modified_ns: int) -> Path:
-        target = self.cache_path(item_id, modified_ns)
+    def ensure_thumbnail(self, item_id: str, source: Path, version: str | int) -> Path:
+        target = self.cache_path(item_id, version)
         if target.exists() and target.stat().st_size > 0:
             return target
         temp = target.with_suffix(".tmp.jpg")
@@ -55,4 +63,3 @@ class ThumbnailService:
     @staticmethod
     def mime_type(path: Path) -> str:
         return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp", ".tif": "image/tiff", ".tiff": "image/tiff"}.get(path.suffix.lower(), "application/octet-stream")
-

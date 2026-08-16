@@ -13,12 +13,16 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-
 PROJECT_DIR = Path(__file__).resolve().parent
 OPTION_FILE = PROJECT_DIR / "option.yml"
 DOWNLOAD_DIR = PROJECT_DIR / "downloads"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 PROGRESS_OUTPUT_LOCK = threading.Lock()
+
+WEBUI_DIR = PROJECT_DIR / "JMComic-WebUI"
+if str(WEBUI_DIR) not in sys.path:
+    sys.path.insert(0, str(WEBUI_DIR))
+from backend.services.download_lock import album_lock, AlbumLockError
 
 
 def safe_folder_text(value: str, fallback: str) -> str:
@@ -60,21 +64,33 @@ def set_read_only(root: Path) -> None:
         root.chmod(0o555)
 
 
-def notify_webui(changed_name: str) -> None:
+def notify_webui(changed_name: str) -> bool:
+    port = os.getenv("JM_WEBUI_PORT", "8765")
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        status_request = urllib.request.Request(f"{base_url}/api/auth/status", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(status_request, timeout=2) as response:
+            auth = json.load(response)
+        csrf = str(auth.get("csrf_token") or "")
+        if not auth.get("authenticated") or not csrf:
+            raise RuntimeError("WebUI 未提供本机 CSRF 凭证")
+    except Exception as error:
+        print(f"提示：下载已成功，但 WebUI 刷新失败（无法读取本机凭证：{error}）")
+        return False
     payload = json.dumps({"changed_names": [changed_name]}).encode("utf-8")
     request = urllib.request.Request(
-        "http://127.0.0.1:8765/api/scan",
+        f"{base_url}/api/scan",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "Origin": base_url, "X-CSRF-Token": csrf},
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=2):
             pass
-    except Exception:
-        # The downloader remains usable when WebUI is not running. The next
-        # WebUI startup or manual scan will still discover the final folder.
-        pass
+        return True
+    except Exception as error:
+        print(f"提示：下载已成功，但 WebUI 刷新失败（{error}）")
+        return False
 
 
 def parse_album_ids(text: str) -> list[str]:
@@ -199,6 +215,7 @@ def run(album_ids: list[str]) -> int:
 
     jmcomic.JmModuleConfig.disable_jm_log()
     pending_ids: list[str] = []
+    cancel_event = threading.Event()
     for album_id in album_ids:
         final_existing = existing_final_dir(album_id)
         if final_existing:
@@ -212,6 +229,12 @@ def run(album_ids: list[str]) -> int:
         return 0
 
     def download_one(album_id: str, album_index: int) -> tuple[str, int, Path]:
+        with album_lock(DOWNLOAD_DIR, album_id):
+            return download_one_unlocked(album_id, album_index)
+
+    def download_one_unlocked(album_id: str, album_index: int) -> tuple[str, int, Path]:
+        if cancel_event.is_set():
+            raise KeyboardInterrupt
         if existing_final_dir(album_id):
             raise RuntimeError(f"正式书库已存在 JM{album_id}，已跳过本次下载")
 
@@ -222,7 +245,7 @@ def run(album_ids: list[str]) -> int:
         # 每次只显示一个章节的进度；章节里的图片仍按 option.yml 并发下载。
         option.download.threading.photo = 1
         option.dir_rule = DirRule("Bd / (P{Pindex})-{Ptitle}", base_dir=str(part_dir))
-        progress = ProgressPrinter(album_index, len(album_ids))
+        progress = ProgressPrinter(album_index, len(pending_ids))
         album_title = f"JM{album_id}"
 
         class ProgressDownloader(jmcomic.JmDownloader):
@@ -237,6 +260,8 @@ def run(album_ids: list[str]) -> int:
                 progress.start_photo(photo.id, photo.name, len(photo))
 
             def before_image(self, image, img_save_path):
+                if cancel_event.is_set():
+                    raise KeyboardInterrupt
                 super().before_image(image, img_save_path)
                 if image.exists and image.cache:
                     progress.advance()
@@ -259,6 +284,8 @@ def run(album_ids: list[str]) -> int:
             downloader=ProgressDownloader,
             check_exception=True,
         )
+        if cancel_event.is_set():
+            raise KeyboardInterrupt
         images = validate_images(part_dir)
         candidate_title = safe_folder_text(album_title, f"JM{album_id}")
         final_dir = DOWNLOAD_DIR / f"{album_id} {candidate_title}"
@@ -279,7 +306,8 @@ def run(album_ids: list[str]) -> int:
         succeeded = 0
         failures: dict[str, BaseException] = {}
         future_to_album = {}
-        with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="jm-download") as executor:
+        executor = ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="jm-download")
+        try:
             for album_id in batch_ids:
                 future_to_album[executor.submit(download_one, album_id, album_index[album_id])] = album_id
 
@@ -296,6 +324,14 @@ def run(album_ids: list[str]) -> int:
                     # in the main thread so the batch summary remains deterministic.
                     with PROGRESS_OUTPUT_LOCK:
                         print(f"✗ JM{album_id} 下载失败：{ProgressPrinter._clean(error, 120)}")
+        except KeyboardInterrupt:
+            cancel_event.set()
+            for future in future_to_album:
+                future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
         return succeeded, failures
 
     retry_delays = (1, 2, 30)
@@ -307,7 +343,8 @@ def run(album_ids: list[str]) -> int:
             if attempt:
                 delay = retry_delays[attempt - 1]
                 print(f"\n发现 {len(current_ids)} 个失败任务，第 {attempt} 次重试将在 {delay} 秒后开始。")
-                time.sleep(delay)
+                if cancel_event.wait(delay):
+                    raise KeyboardInterrupt
                 print(f"开始第 {attempt} 次重试：" + " ".join(current_ids))
 
             round_succeeded, failures = download_batch(
@@ -319,6 +356,7 @@ def run(album_ids: list[str]) -> int:
                 break
             current_ids = [album_id for album_id in current_ids if album_id in failures]
     except KeyboardInterrupt:
+        cancel_event.set()
         print("\n已取消。")
         return 130
 

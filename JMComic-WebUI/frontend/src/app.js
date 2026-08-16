@@ -8,6 +8,8 @@ const state = {
   view: 'library',
   items: [],
   hiddenItems: [],
+  hiddenPage: 0,
+  hiddenPages: 0,
   selected: new Set(),
   selectionMode: false,
   lastSelected: null,
@@ -32,10 +34,18 @@ let csrfToken = null;
 let taskPoller;
 let scanPoller;
 
-async function ensureCsrf() {
-  if (csrfToken) return csrfToken;
+async function loadAuthStatus() {
   const response = await fetch('/api/auth/status', { cache: 'no-store' });
   const payload = await response.json().catch(() => ({}));
+  if (payload.authenticated && payload.csrf_token) csrfToken = payload.csrf_token;
+  $('#remote-admin').classList.toggle('hidden', payload.device?.device_id !== 'loopback');
+  if (payload.device?.device_id === 'loopback') $('#remote-admin').textContent = payload.lan_restart_supported === false ? '本机设备管理' : '远程连接';
+  return payload;
+}
+
+async function ensureCsrf() {
+  if (csrfToken) return csrfToken;
+  const payload = await loadAuthStatus();
   if (!payload.authenticated) {
     location.replace(`/pair.html?next=${encodeURIComponent(location.pathname + location.search)}`);
     throw new Error('设备需要重新配对');
@@ -127,7 +137,7 @@ function showView(view) {
   $$('.nav-link').forEach((button) => button.classList.toggle('active', button.dataset.view === view));
   $$('.view-panel').forEach((panel) => panel.classList.toggle('active-view', panel.id === `${view}-view`));
   if (view === 'library') { loadLibrary(); void scanPoller?.start(); }
-  if (view === 'hidden') loadHidden();
+  if (view === 'hidden') { state.hiddenPage = 0; loadHidden(); }
   if (view === 'discover') loadDiscover();
   if (view === 'download') loadDownload();
   if (view === 'tasks') void taskPoller?.start();
@@ -226,9 +236,15 @@ function renderPagination(result) {
 
 async function loadHidden() {
   try {
-    const result = await api('/api/library?view=hidden&limit=100&sort=recent');
+    const result = await api(`/api/library?view=hidden&limit=${DEFAULT_LIBRARY_PAGE_SIZE}&page=${state.hiddenPage}&sort=recent`);
     state.hiddenItems = result.items;
     renderGrid($('#hidden-grid'), state.hiddenItems);
+    state.hiddenPages = result.pages || 0;
+    const pagination = $('#hidden-pagination');
+    pagination.classList.toggle('hidden', state.hiddenPages <= 1);
+    $('#hidden-page-label').textContent = state.hiddenPages ? `第 ${state.hiddenPage + 1} / ${state.hiddenPages} 页 · 当前页 ${result.items.length} 本` : '';
+    $('#hidden-prev').disabled = state.hiddenPage <= 0;
+    $('#hidden-next').disabled = state.hiddenPage >= state.hiddenPages - 1;
   } catch (error) { toast(error.message, true); }
 }
 
@@ -299,18 +315,48 @@ function exitSelection() {
   updateSelectionUI();
 }
 
+function moveDetailNoteToHeader(root) {
+  const noteSection = $('#note-input', root)?.closest('.detail-section');
+  const detailHead = $('.detail-head', root);
+  if (!noteSection || !detailHead) return;
+  noteSection.classList.add('detail-note');
+  detailHead.append(noteSection);
+}
+
 async function openDetails(id) {
   try {
     const item = await api(`/api/library/${encodeURIComponent(id)}`);
     state.currentItem = item;
     const dialog = $('#detail-dialog');
     const effectiveDirection = item.effective_reading_direction || 'ltr';
+    const coverPageNumber = item.cover_page_number || (item.page_count ? 1 : '');
     $('#detail-content').innerHTML = `<div class="detail-head"><img class="detail-cover" src="${item.thumbnail_url}" alt="${esc(item.title)}"><div class="detail-copy"><div class="eyebrow">${item.media_type.toUpperCase()} ITEM</div><h2>${esc(item.title)}</h2>${item.display_title && item.source_title && item.display_title !== item.source_title ? `<div class="detail-source-title">原始名称：${esc(item.source_title)}</div>` : ''}<div class="detail-id">${esc(item.external_id ? `JM${item.external_id}` : item.id)}</div><p class="muted">${item.page_count} 页 · ${formatBytes(item.total_bytes)} · ${item.author_text ? `作者：${esc(item.author_text)}` : '未记录作者'}</p><div class="detail-actions"><button id="open-reader" class="primary-btn">开始阅读</button><button id="toggle-hidden" class="secondary-btn">${item.hidden ? '恢复显示' : '隐藏'}</button><button id="recheck-item" class="ghost-btn">重新检查本书</button></div></div></div><div class="detail-section"><div class="detail-label">显示名称</div><div class="title-edit-row"><input id="display-title-input" class="small-input" value="${esc(item.display_title || '')}" placeholder="留空则使用原始名称"><button id="save-display-title" class="secondary-btn">保存名称</button></div><p class="muted">原始名称：${esc(item.source_title || item.title)} · 只影响 WebUI，不会重命名文件夹。</p></div><div class="detail-section"><div class="detail-label">阅读布局与翻页</div><div class="reader-settings"><label>阅读布局<select id="reading-layout"><option value="paged" ${item.reading_layout !== 'vertical' ? 'selected' : ''}>传统分页</option><option value="vertical" ${item.reading_layout === 'vertical' ? 'selected' : ''}>连续条漫</option></select></label><label class="check-label"><input id="reading-layout-locked" type="checkbox" ${item.reading_layout_locked ? 'checked' : ''}> 锁定阅读布局</label><label>阅读方向<select id="reading-direction"><option value="inherit" ${item.reading_direction === 'inherit' ? 'selected' : ''}>跟随全局（${effectiveDirection === 'rtl' ? '右 ← 左' : '左 → 右'}）</option><option value="ltr" ${item.reading_direction === 'ltr' ? 'selected' : ''}>左 → 右</option><option value="rtl" ${item.reading_direction === 'rtl' ? 'selected' : ''}>右 ← 左</option></select></label><label class="check-label"><input id="spread-cover-single" type="checkbox" ${item.spread_cover_single ? 'checked' : ''}> 双页模式封面单独显示</label><button id="save-reader-settings" class="secondary-btn">保存阅读设置</button></div><p class="muted">连续条漫模式暂不使用阅读方向和双页设置；切回分页后会恢复。</p></div><div class="detail-section"><div class="detail-label">评分</div><div class="rating-picker">${[1, 2, 3, 4, 5, 6].map((value) => `<button data-rating="${value}" class="${value === 6 ? 'special' : ''} ${item.rating >= value ? 'active' : ''}" title="${value === 6 ? '5 星+' : `${value} 星`}">${value === 6 ? '✦' : '★'}</button>`).join('')}<button id="clear-rating" data-rating="0" class="rating-clear ${!item.rating ? 'active' : ''}" title="清除评分">清除</button></div></div><div class="detail-section"><div class="detail-label">备注 <span id="note-status" class="save-status">已保存</span></div><textarea id="note-input" class="note-input" placeholder="写一句简短备注…">${esc(item.note)}</textarea></div><div class="detail-section"><div class="detail-label">标签 · 自动识别结果可人工锁定</div><div id="tag-editor" class="tag-editor">${item.tags.map((tag) => `<span class="tag ${esc(tag.kind)}">${esc(tag.canonical_name || tag.name)}${tag.item_source === 'manual' ? '<button class="tag-remove" data-tag-id="' + tag.id + '">×</button>' : ''}</span>`).join('') || '<span class="muted">暂无标签</span>'}</div><div class="add-tag-row"><input id="new-tag" class="small-input" placeholder="新增人工标签"><select id="new-tag-kind" class="small-input"><option value="topic">主题</option><option value="work">作品/IP</option><option value="character">角色</option></select><button id="add-tag" class="secondary-btn">添加</button></div></div>${item.issues?.length ? `<div class="detail-section"><div class="detail-label">存在问题</div><p class="muted issue-text">${item.issues.map((issue) => esc(issue.message)).join('；')}</p><div class="detail-actions"><button id="ignore-issue" class="ghost-btn">${item.issue_ignored ? '取消忽略' : '标记为已知问题'}</button></div></div>` : ''}`;
+    moveDetailNoteToHeader($('#detail-content'));
+    const coverSection = `<div class="detail-section"><div class="detail-label">书库封面</div><div class="cover-setting-row"><label>使用第 <input id="cover-page-input" class="small-input cover-page-input" type="number" min="1" max="${item.page_count}" value="${coverPageNumber}" ${item.page_count ? '' : 'disabled'}> 页</label><button id="save-cover-page" class="secondary-btn" ${item.page_count ? '' : 'disabled'}>保存封面</button><button id="reset-cover-page" class="ghost-btn" ${item.page_count ? '' : 'disabled'}>恢复自动封面</button></div><p id="cover-page-status" class="muted">当前显示第 ${coverPageNumber || '—'} 页${item.cover_source === 'manual' ? '（手动设置）' : '（自动）'}；只影响 WebUI，不会修改原始图片。</p></div>`;
+    const readingSection = $$('.detail-section', $('#detail-content')).find((section) => $('#reading-layout', section));
+    readingSection?.insertAdjacentHTML('beforebegin', coverSection);
     $$('.dialog-close').forEach((button) => button.onclick = () => closeDialog(button.dataset.close));
     $('#open-reader').onclick = () => openReader(item);
     $('#toggle-hidden').onclick = () => updateItem(item.id, { hidden: !item.hidden }, true);
     $('#recheck-item').onclick = () => { toast('正在重新检查本书…'); api(`/api/library/${encodeURIComponent(item.id)}/rescan`, { method: 'POST' }).then(() => toast('本书检查任务已加入任务中心')).catch((error) => toast(error.message, true)); };
     $('#save-display-title').onclick = async () => { const saved = await updateItem(item.id, { display_title: $('#display-title-input').value }); if (saved) { toast('显示名称已保存'); openDetails(item.id); loadLibrary(); } };
+    const saveCoverPage = async (pageNumber) => {
+      const saved = await updateItem(item.id, { cover_page: pageNumber });
+      if (!saved) return;
+      $('.detail-cover', dialog).src = saved.thumbnail_url;
+      $('#cover-page-input').value = saved.cover_page_number || 1;
+      $('#cover-page-status').textContent = `当前显示第 ${saved.cover_page_number || 1} 页${saved.cover_source === 'manual' ? '（手动设置）' : '（自动）'}；只影响 WebUI，不会修改原始图片。`;
+      await loadLibrary();
+    };
+    $('#save-cover-page').onclick = () => {
+      const value = Number($('#cover-page-input').value);
+      if (!Number.isInteger(value) || value < 1 || value > item.page_count) {
+        toast(`封面页码必须在 1–${item.page_count} 范围内`, true);
+        return;
+      }
+      void saveCoverPage(value);
+    };
+    $('#reset-cover-page').onclick = () => void saveCoverPage(null);
     $('#save-reader-settings').onclick = async () => { const saved = await updateItem(item.id, { reading_layout: $('#reading-layout').value, reading_layout_locked: $('#reading-layout-locked').checked, reading_direction: $('#reading-direction').value, spread_cover_single: $('#spread-cover-single').checked }); if (saved) { toast('阅读设置已保存'); openDetails(item.id); } };
     $$('.rating-picker button').forEach((button) => button.onclick = async () => {
       const saved = await updateItem(item.id, { rating: Number(button.dataset.rating) });
@@ -601,7 +647,7 @@ async function confirmTitleImport() {
 async function renderBackups() {
   try {
     const result = await api('/api/backups');
-    $('#backups-list').innerHTML = result.backups.map((backup) => `<div class="backup-row"><div><strong>${esc(backup.created_at || backup.path)}</strong><div class="backup-meta">${backup.summary.items || 0} 本 · ${backup.summary.tags || 0} 个标签 · ${backup.summary.tasks || 0} 条任务</div></div><button class="secondary-btn restore-backup" data-path="${esc(backup.path)}">预览并恢复</button></div>`).join('') || '<p class="muted">还没有备份。</p>';
+    $('#backups-list').innerHTML = result.backups.map((backup) => backup.valid === false ? `<div class="backup-row invalid"><div><strong>${esc(backup.path)}</strong><div class="backup-meta">${esc(backup.error || '备份文件无效')}</div></div></div>` : `<div class="backup-row"><div><strong>${esc(backup.created_at || backup.path)}</strong><div class="backup-meta">${backup.summary.items || 0} 本 · ${backup.summary.tags || 0} 个标签 · ${backup.summary.tasks || 0} 条任务</div></div><button class="secondary-btn restore-backup" data-path="${esc(backup.path)}">预览并恢复</button></div>`).join('') || '<p class="muted">还没有备份。</p>';
     $$('.restore-backup').forEach((button) => button.onclick = () => restoreBackup(button.dataset.path));
   } catch (error) { toast(error.message, true); }
 }
@@ -645,12 +691,22 @@ async function loadScanStatus() {
   } catch (error) { $('#scan-status').textContent = '扫描状态暂时不可用'; return state.view === 'library' ? 6000 : false; }
 }
 
-taskPoller = createExclusivePoller(loadTasks);
+async function loadIncoming() {
+  try {
+    const result = await api('/api/incoming');
+    $('#incoming-list').innerHTML = result.items.map((item) => `<article class="incoming-row"><div><strong>JM${esc(item.external_id || '?')}</strong><span>${esc(item.name)}</span><small>${esc(item.size_label)} · 最后修改 ${esc(item.modified_at)}</small></div><span class="status-skip">保留中 · 可重试</span></article>`).join('') || '<p class="muted">当前没有未完成下载。</p>';
+  } catch (error) { toast(error.message, true); }
+}
+
+taskPoller = createExclusivePoller(async () => { await loadTasks(); await loadIncoming(); });
 scanPoller = createExclusivePoller(loadScanStatus);
 
 document.addEventListener('click', (event) => {
   const nav = event.target.closest('.nav-link');
-  if (nav) showView(nav.dataset.view);
+  if (nav?.dataset.action === 'mobile-more') { $('#mobile-actions-dialog').showModal(); return; }
+  if (nav?.dataset.view) showView(nav.dataset.view);
+  const mobileView = event.target.closest('[data-mobile-view]');
+  if (mobileView) { closeDialog('mobile-actions-dialog'); showView(mobileView.dataset.mobileView); }
 });
 $('#selection-mode').onclick = () => state.selectionMode ? exitSelection() : enterSelection();
 $('#cancel-selection').onclick = exitSelection;
@@ -662,6 +718,9 @@ $('#refresh-discover').onclick = loadDiscover;
 $('#download-parse').onclick = parseAndDownload;
 $('#download-clear').onclick = () => { $('#download-input').value = ''; state.downloadItems = []; renderDownloadList(); };
 $('#open-backup').onclick = () => { $('#backup-dialog').showModal(); renderBackups(); renderAliases(); };
+$('#mobile-open-backup').onclick = () => { closeDialog('mobile-actions-dialog'); $('#backup-dialog').showModal(); renderBackups(); renderAliases(); };
+$('#mobile-rescan').onclick = () => { closeDialog('mobile-actions-dialog'); $('#rescan').click(); };
+$('#close-mobile-actions').onclick = () => closeDialog('mobile-actions-dialog');
 $('#create-backup').onclick = async () => { try { await api('/api/backup', { method: 'POST' }); toast('备份已创建'); renderBackups(); } catch (error) { toast(error.message, true); } };
 $('#refresh-backups').onclick = renderBackups;
 $('#add-alias').onclick = addAlias;
@@ -671,6 +730,8 @@ $('#issue-filter').onchange = () => { state.libraryPage = 0; loadLibrary(); };
 $('#sort').onchange = () => { state.libraryPage = 0; loadLibrary(); };
 $('#library-prev').onclick = () => { if (state.libraryPage > 0) { state.libraryPage -= 1; loadLibrary(); } };
 $('#library-next').onclick = () => { if (state.libraryPage < state.libraryPages - 1) { state.libraryPage += 1; loadLibrary(); } };
+$('#hidden-prev').onclick = () => { if (state.hiddenPage > 0) { state.hiddenPage -= 1; loadHidden(); } };
+$('#hidden-next').onclick = () => { if (state.hiddenPage < state.hiddenPages - 1) { state.hiddenPage += 1; loadHidden(); } };
 $('#task-status-filter').onchange = () => void taskPoller.start();
 $('#task-kind-filter').onchange = () => void taskPoller.start();
 $('#clear-completed-tasks').onclick = async () => { try { const result = await api('/api/tasks/cleanup', { method: 'POST', body: JSON.stringify({ kind: $('#task-kind-filter').value }) }); toast(`已清理 ${result.removed} 条已完成任务`); void taskPoller.start(); } catch (error) { toast(error.message, true); } };
@@ -744,6 +805,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 renderTagFilters();
+loadAuthStatus().catch(() => $('#remote-admin').classList.add('hidden'));
 loadManualTags();
 loadLibrary();
 void scanPoller.start();

@@ -24,17 +24,23 @@ CREATE TABLE IF NOT EXISTS library_items (
     title TEXT NOT NULL,
     root_relpath TEXT NOT NULL UNIQUE,
     cover_relpath TEXT,
+    cover_page_index INTEGER,
+    cover_source TEXT NOT NULL DEFAULT 'auto' CHECK (cover_source IN ('auto', 'manual')),
+    cover_updated_at TEXT,
     added_at TEXT NOT NULL,
     modified_ns INTEGER NOT NULL DEFAULT 0,
     fingerprint TEXT NOT NULL DEFAULT '',
     page_count INTEGER NOT NULL DEFAULT 0,
     file_count INTEGER NOT NULL DEFAULT 0,
     total_bytes INTEGER NOT NULL DEFAULT 0,
+    cover_fingerprint TEXT NOT NULL DEFAULT '',
     author_text TEXT NOT NULL DEFAULT '',
     metadata_json TEXT NOT NULL DEFAULT '{}',
     issues_json TEXT NOT NULL DEFAULT '[]',
     hidden INTEGER NOT NULL DEFAULT 0,
     issue_ignored INTEGER NOT NULL DEFAULT 0,
+    missing_count INTEGER NOT NULL DEFAULT 0,
+    missing_at TEXT,
     rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 6),
     note TEXT NOT NULL DEFAULT '',
     reading_layout TEXT NOT NULL DEFAULT 'paged' CHECK (reading_layout IN ('paged', 'vertical')),
@@ -139,6 +145,7 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     device_id TEXT PRIMARY KEY,
     device_name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
+    pairing_code TEXT,
     created_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     revoked_at TEXT
@@ -191,15 +198,25 @@ class Database:
                 "reading_layout": "ALTER TABLE library_items ADD COLUMN reading_layout TEXT NOT NULL DEFAULT 'paged' CHECK (reading_layout IN ('paged', 'vertical'))",
                 "reading_layout_source": "ALTER TABLE library_items ADD COLUMN reading_layout_source TEXT NOT NULL DEFAULT 'auto' CHECK (reading_layout_source IN ('auto', 'manual'))",
                 "reading_layout_locked": "ALTER TABLE library_items ADD COLUMN reading_layout_locked INTEGER NOT NULL DEFAULT 0 CHECK (reading_layout_locked IN (0, 1))",
+                "cover_fingerprint": "ALTER TABLE library_items ADD COLUMN cover_fingerprint TEXT NOT NULL DEFAULT ''",
+                "cover_page_index": "ALTER TABLE library_items ADD COLUMN cover_page_index INTEGER",
+                "cover_source": "ALTER TABLE library_items ADD COLUMN cover_source TEXT NOT NULL DEFAULT 'auto' CHECK (cover_source IN ('auto', 'manual'))",
+                "cover_updated_at": "ALTER TABLE library_items ADD COLUMN cover_updated_at TEXT",
+                "missing_count": "ALTER TABLE library_items ADD COLUMN missing_count INTEGER NOT NULL DEFAULT 0",
+                "missing_at": "ALTER TABLE library_items ADD COLUMN missing_at TEXT",
             }
             for name, statement in migrations.items():
                 if name not in columns:
                     connection.execute(statement)
+            device_columns = {row["name"] for row in connection.execute("PRAGMA table_info(paired_devices)").fetchall()}
+            if "pairing_code" not in device_columns:
+                connection.execute("ALTER TABLE paired_devices ADD COLUMN pairing_code TEXT")
             connection.execute("UPDATE library_items SET source_title = title WHERE source_title = ''")
             connection.execute("UPDATE library_items SET display_title_source = 'original' WHERE display_title = '' OR display_title_source = ''")
             connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('default_reading_direction', 'rtl')")
-            connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '5')")
-            connection.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 5")
+            connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('max_paired_devices', '2')")
+            connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '7')")
+            connection.execute("UPDATE meta SET value = '7' WHERE key = 'schema_version' AND CAST(value AS INTEGER) < 7")
             connection.commit()
 
     @contextmanager

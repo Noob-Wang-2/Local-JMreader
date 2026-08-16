@@ -2,18 +2,19 @@
 set -euo pipefail
 
 project_dir="${0:A:h}"
-webui_url="http://127.0.0.1:8765"
+port="${JM_WEBUI_PORT:-8765}"
+webui_url="http://127.0.0.1:$port"
 
 cd "$project_dir"
 
-if /usr/bin/curl -fsS "$webui_url" >/dev/null 2>&1; then
+if /usr/bin/curl -fsS "$webui_url/api/auth/status" 2>/dev/null | /usr/bin/grep -q 'authenticated'; then
   /usr/bin/open "$webui_url"
   exit 0
 fi
 
 (
   for attempt in {1..100}; do
-    if /usr/bin/curl -fsS "$webui_url" >/dev/null 2>&1; then
+    if /usr/bin/curl -fsS "$webui_url/api/auth/status" 2>/dev/null | /usr/bin/grep -q 'authenticated'; then
       /usr/bin/open "$webui_url"
       exit 0
     fi

@@ -65,7 +65,7 @@ function isVertical() { return state.readingLayout === 'vertical'; }
 function updateLayoutControls() {
   document.body.classList.toggle('reader-layout-vertical', isVertical());
   $('#reader-layout').textContent = `阅读模式：${isVertical() ? '连续' : '分页'}`;
-  $('#reader-help').textContent = isVertical() ? 'Space 翻一屏 · [ ] 切换章节 · Esc 关闭标签页' : '← → 切换页面 · Esc 关闭标签页';
+  $('#reader-help').textContent = isVertical() ? 'Space 翻一屏 · [ ] 切换章节 · Esc 返回书库' : '← → 切换页面 · Esc 返回书库';
   $('#previous-book').classList.toggle('hidden', !isVertical());
   $('#next-book').classList.toggle('hidden', !isVertical());
   $('#previous-book').disabled = !state.books.length || state.books.findIndex((book) => book.id === state.currentBookId) <= 0;
@@ -257,7 +257,7 @@ function renderThumbnails() {
   pageInput.placeholder = rangeLabel;
   pageInput.setAttribute('aria-label', pages.length ? `输入页码，范围 ${rangeLabel}` : '没有可跳转的页面');
   pageRange.textContent = pages.length ? `范围 ${rangeLabel}` : '没有可跳转页面';
-  $('#thumbnail-grid').innerHTML = pages.map((page, index) => `<button class="thumbnail-button${index === state.currentPage ? ' active' : ''}" type="button" data-page-position="${index}" aria-label="第 ${index + 1} 页"><img src="${page.url}" alt="第 ${index + 1} 页" loading="lazy"><span>${index + 1}</span></button>`).join('');
+  $('#thumbnail-grid').innerHTML = pages.map((page, index) => `<button class="thumbnail-button${index === state.currentPage ? ' active' : ''}" type="button" data-page-position="${index}" aria-label="第 ${index + 1} 页"><img src="${page.thumbnail_url || page.url}" alt="第 ${index + 1} 页" loading="lazy"><span>${index + 1}</span></button>`).join('');
 }
 
 function jumpToPage() {
@@ -270,12 +270,14 @@ function jumpToPage() {
     return;
   }
   state.currentPage = pageNumber - 1;
+  scheduleProgressSave({ book_id: state.currentBookId || '', page_index: state.currentPage, anchor_offset: 0 });
   input.value = '';
   renderPage();
   keepChromeVisible();
 }
 
 function renderPage() {
+  updateLayoutControls();
   if (isVertical()) { renderVertical(state.initialProgress); state.initialProgress = null; return; }
   destroyRenderer();
   const pages = currentPages();
@@ -307,6 +309,7 @@ function movePage(direction) {
   const step = state.spread && !(state.spreadCoverSingle && state.currentPage === 0) ? 2 : 1;
   const nextPage = state.currentPage + direction * step;
   state.currentPage = Math.max(0, Math.min(pages.length - 1, nextPage));
+  scheduleProgressSave({ book_id: state.currentBookId || '', page_index: state.currentPage, anchor_offset: 0 });
   renderPage();
 }
 
@@ -359,6 +362,7 @@ async function toggleReadingDirection() {
 function selectBook(bookId, { restoreProgress = false } = {}) {
   if (!state.books.some((book) => book.id === bookId)) return;
   if (isVertical()) saveProgress();
+  else if (state.progress) saveProgress();
   state.currentBookId = bookId;
   state.currentPage = 0;
   state.initialProgress = restoreProgress ? state.initialProgress : null;
@@ -421,17 +425,43 @@ function closePreview() {
 function scheduleChromeHide() {
   clearTimeout(state.chromeTimer);
   state.chromeTimer = setTimeout(() => {
-    if ($('#reader-toolbar').matches(':hover') || $('#reader-topbar')?.matches(':hover') || !$('#thumbnail-panel').classList.contains('hidden')) {
+    if ($('#reader-toolbar').matches(':hover') || $('.reader-topbar')?.matches(':hover') || !$('#thumbnail-panel').classList.contains('hidden')) {
       scheduleChromeHide();
       return;
     }
     document.body.classList.add('reader-chrome-hidden');
+    setChromeInteractivity(true);
   }, 2800);
 }
 
 function showChrome() {
   document.body.classList.remove('reader-chrome-hidden');
+  setChromeInteractivity(false);
   scheduleChromeHide();
+}
+
+function setChromeInteractivity(hidden) {
+  ['.reader-topbar', '.reader-toolbar'].forEach((selector) => {
+    const node = $(selector);
+    if (!node) return;
+    node.setAttribute('aria-hidden', String(hidden));
+    if (hidden) {
+      node.setAttribute('inert', '');
+      node.querySelectorAll('a, button, input, select, textarea, [tabindex]').forEach((child) => {
+        if (!child.dataset.readerTabindex) child.dataset.readerTabindex = child.hasAttribute('tabindex') ? child.getAttribute('tabindex') : 'auto';
+        child.setAttribute('tabindex', '-1');
+      });
+    } else {
+      node.removeAttribute('inert');
+      node.querySelectorAll('[data-reader-tabindex]').forEach((child) => {
+        const previous = child.dataset.readerTabindex;
+        if (previous === 'auto') child.removeAttribute('tabindex');
+        else child.setAttribute('tabindex', previous);
+        delete child.dataset.readerTabindex;
+      });
+    }
+    if ('inert' in node) node.inert = hidden;
+  });
 }
 
 function keepChromeVisible() {
@@ -444,6 +474,7 @@ function toggleChrome() {
   else {
     clearTimeout(state.chromeTimer);
     document.body.classList.add('reader-chrome-hidden');
+    setChromeInteractivity(true);
   }
 }
 
@@ -482,14 +513,17 @@ async function init() {
   $('#reader-item-id').title = `作品编号：${itemCode}`;
   try {
     const progress = await api(`/api/library/${encodeURIComponent(itemId)}/progress`);
-    if (progress.layout === 'vertical' && progress.book_id && state.books.some((book) => book.id === progress.book_id)) {
+    if (progress.book_id && state.books.some((book) => book.id === progress.book_id)) {
       state.currentBookId = progress.book_id;
-      state.initialProgress = progress;
+      state.progress = progress;
+      if (progress.layout === 'vertical') state.initialProgress = progress;
+      else state.currentPage = Number(progress.page_index) || 0;
     }
   } catch (_) { /* A missing/old progress record is equivalent to a new reader. */ }
   renderBookList();
   renderPage();
   document.body.classList.add('reader-chrome-hidden');
+  setChromeInteractivity(true);
 }
 
 $('#previous-page').onclick = () => { movePhysical('left'); keepChromeVisible(); };
@@ -591,6 +625,6 @@ function returnToLibrary() {
   else location.href = '/';
 }
 window.addEventListener('resize', () => { if (!isVertical()) renderPage(); });
-window.addEventListener('pagehide', () => { if (isVertical()) saveProgress(); destroyRenderer(); });
+window.addEventListener('pagehide', () => { saveProgress(); destroyRenderer(); });
 
 init().catch((error) => showError(error.message));
