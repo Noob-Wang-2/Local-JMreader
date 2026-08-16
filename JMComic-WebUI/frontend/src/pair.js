@@ -16,7 +16,18 @@ async function status() {
   if (!payload.pairing_open) {
     message.textContent = '当前没有开放的配对 PIN，请在 Mac 本机生成新 PIN。';
     submit.disabled = true;
+  } else if (pinInput.value.length < 4) {
+    message.textContent = '已检测到可用 PIN，请输入四位数字。';
+    submit.disabled = false;
   }
+}
+
+let statusTimer = null;
+function scheduleStatusCheck() {
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(async () => {
+    try { await status(); } finally { scheduleStatusCheck(); }
+  }, 4000);
 }
 
 form.addEventListener('submit', async (event) => {
@@ -46,4 +57,4 @@ form.addEventListener('submit', async (event) => {
   }
 });
 
-status().catch(() => { message.textContent = '暂时无法连接 Mac 服务。'; });
+status().catch(() => { message.textContent = '暂时无法连接 Mac 服务。'; }).finally(scheduleStatusCheck);

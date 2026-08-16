@@ -70,7 +70,34 @@ class LibraryPaginationTests(unittest.TestCase):
             columns = {row["name"] for row in database.execute("PRAGMA table_info(library_items)").fetchall()}
             self.assertTrue({"reading_layout", "reading_layout_source", "reading_layout_locked"}.issubset(columns))
             self.assertIsNotNone(database.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='reading_progress'").fetchone())
-            self.assertEqual(database.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"], "5")
+            self.assertEqual(database.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"], "7")
+            database.close()
+
+    def test_schema_five_device_table_migrates_without_losing_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "library.db"
+            connection = sqlite3.connect(path)
+            connection.executescript("""
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO meta(key, value) VALUES ('schema_version', '5');
+                CREATE TABLE paired_devices (
+                    device_id TEXT PRIMARY KEY, device_name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL, revoked_at TEXT
+                );
+                INSERT INTO paired_devices(device_id, device_name, token_hash, created_at, last_seen_at)
+                VALUES ('legacy', '旧 iPad', 'digest', 'created', 'seen');
+            """)
+            connection.commit()
+            connection.close()
+
+            database = Database(path)
+            columns = {row["name"] for row in database.execute("PRAGMA table_info(paired_devices)").fetchall()}
+            row = database.execute("SELECT device_name, pairing_code FROM paired_devices WHERE device_id='legacy'").fetchone()
+            self.assertIn("pairing_code", columns)
+            self.assertEqual(row["device_name"], "旧 iPad")
+            self.assertIsNone(row["pairing_code"])
+            self.assertEqual(database.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()["value"], "7")
             database.close()
 
     def test_layout_defaults_and_progress_cascade(self) -> None:

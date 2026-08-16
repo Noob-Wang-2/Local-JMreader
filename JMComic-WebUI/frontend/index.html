@@ -31,6 +31,7 @@
         <button class="nav-link" data-view="hidden">已隐藏</button>
       </nav>
       <div class="top-actions">
+        <a class="secondary-btn remote-admin-link hidden" id="remote-admin" href="/admin.html">远程连接</a>
         <button class="icon-btn" id="open-backup" title="备份与恢复" aria-label="备份与恢复">↥</button>
         <button class="icon-btn" id="rescan" title="重新扫描" aria-label="重新扫描">↻</button>
         <button class="primary-btn" id="selection-mode">选择</button>
@@ -83,7 +84,7 @@
         <div id="download-result" class="download-list"></div>
         <div class="detail-section"><div class="detail-label">最近下载</div><div id="download-recent-list" class="download-recent-list"></div></div>
       </section>
-      <section id="tasks-view" class="view-panel"><div class="hero-row"><div><div class="eyebrow">BACKGROUND WORK</div><h2>任务中心</h2><p class="muted">导出、扫描和下载都在后台运行,刷新页面不会丢失状态。</p></div></div><div class="task-toolbar"><select id="task-status-filter" aria-label="任务状态筛选"><option value="">全部状态</option><option value="waiting">等待中</option><option value="running">执行中</option><option value="failed">失败</option><option value="completed">已完成</option><option value="cancelled">已取消</option></select><select id="task-kind-filter" aria-label="任务类型筛选"><option value="">全部类型</option><option value="scan">书库扫描</option><option value="download">JM 下载</option><option value="export">7z 导出</option></select><button id="clear-completed-tasks" class="secondary-btn">清理已完成</button></div><div id="tasks-list" class="tasks-list"></div></section>
+      <section id="tasks-view" class="view-panel"><div class="hero-row"><div><div class="eyebrow">BACKGROUND WORK</div><h2>任务中心</h2><p class="muted">导出、扫描和下载都在后台运行,刷新页面不会丢失状态。</p></div></div><div class="task-toolbar"><select id="task-status-filter" aria-label="任务状态筛选"><option value="">全部状态</option><option value="waiting">等待中</option><option value="running">执行中</option><option value="failed">失败</option><option value="completed">已完成</option><option value="cancelled">已取消</option></select><select id="task-kind-filter" aria-label="任务类型筛选"><option value="">全部类型</option><option value="scan">书库扫描</option><option value="download">JM 下载</option><option value="export">7z 导出</option></select><button id="clear-completed-tasks" class="secondary-btn">清理已完成</button></div><div id="tasks-list" class="tasks-list"></div><div class="incoming-panel"><div class="detail-label">未完成下载（只读）</div><p class="muted">中断或失败的临时目录会保留在 .incoming，不会自动删除。</p><div id="incoming-list" class="incoming-list"></div></div></section>
       <section id="titles-view" class="view-panel">
         <div class="hero-row"><div><div class="eyebrow">DISPLAY TITLE WORKSHOP</div><h2>名称管理</h2><p class="muted">只修改 WebUI 显示名称；文件夹、章节目录和图片文件名不会被改动。</p></div></div>
         <div class="title-workflow">
@@ -94,7 +95,7 @@
         <div id="title-import-preview" class="title-import-preview hidden"></div>
         <div class="info-note">导入会先自动创建 WebUI 数据备份。空白“新显示名”会跳过，不会清除已有名称；重复 item_id、无法匹配项目和标题过长都会在预览中明确标记。</div>
       </section>
-      <section id="hidden-view" class="view-panel"><div class="hero-row"><div><div class="eyebrow">OUT OF SIGHT, NOT GONE</div><h2>已隐藏</h2><p class="muted">隐藏只修改索引状态，不移动、不删除原始文件。</p></div></div><div id="hidden-grid" class="library-grid"></div></section>
+      <section id="hidden-view" class="view-panel"><div class="hero-row"><div><div class="eyebrow">OUT OF SIGHT, NOT GONE</div><h2>已隐藏</h2><p class="muted">隐藏只修改索引状态，不移动、不删除原始文件。</p></div></div><div id="hidden-grid" class="library-grid"></div><div id="hidden-pagination" class="pagination hidden"><button id="hidden-prev" class="secondary-btn">上一页</button><span id="hidden-page-label" class="muted"></span><button id="hidden-next" class="secondary-btn">下一页</button></div></section>
     </main>
 
     <div id="selection-bar" class="floating-bar hidden"><div><strong id="selected-count">0</strong><span> 本页已选择</span></div><div class="bar-actions"><button class="ghost-btn" id="cancel-selection">取消</button><button class="ghost-btn" id="bulk-tag">批量标签</button><button class="primary-btn" id="export-selected">导出为 7z</button></div></div>
@@ -103,7 +104,7 @@
       <button class="nav-link" data-view="discover"><span>◇</span>随机</button>
       <button class="nav-link" data-view="download"><span>↓</span>下载</button>
       <button class="nav-link" data-view="tasks"><span>◷</span>任务</button>
-      <button class="nav-link" data-view="titles"><span>•••</span>更多</button>
+      <button class="nav-link" data-action="mobile-more" type="button"><span>•••</span>更多</button>
     </nav>
     <div id="toast-region" class="toast-region" aria-live="polite"></div>
   </div>
@@ -112,6 +113,7 @@
   <dialog id="backup-dialog" class="dialog compact-dialog"><button type="button" class="dialog-close" data-close="backup-dialog" aria-label="关闭备份">×</button><div class="dialog-heading"><div class="eyebrow">LIBRARY SAFETY</div><h2>备份与恢复</h2><p class="muted">备份包含备注、评分、阅读进度、标签、隐藏状态、任务历史和设置，不包含缩略图。</p></div><div class="backup-actions"><button id="create-backup" class="primary-btn">创建新备份</button><button id="refresh-backups" class="secondary-btn">刷新列表</button></div><div id="backups-list" class="backups-list"></div><div class="detail-section"><div class="detail-label">别名归并</div><p class="muted">将不同译名归到同一个角色、作品/IP 或主题；重新扫描时保留并应用。</p><div class="add-tag-row"><input id="alias-input" class="small-input" placeholder="别名"><input id="canonical-input" class="small-input" placeholder="规范标签"><select id="alias-kind" class="small-input"><option value="work">作品/IP</option><option value="character">角色</option><option value="topic">主题</option></select><button id="add-alias" class="secondary-btn">合并</button></div><div id="aliases-list" class="tag-editor"></div></div></dialog>
   <dialog id="action-dialog" class="dialog action-dialog"><div class="dialog-heading"><div class="eyebrow">CONFIRM ACTION</div><h2 id="action-title">确认操作</h2><p id="action-message" class="muted"></p></div><input id="action-input" class="small-input hidden" autocomplete="off"><div class="dialog-actions"><button id="action-cancel" class="secondary-btn">取消</button><button id="action-confirm" class="primary-btn">确定</button></div></dialog>
   <dialog id="filter-dialog" class="dialog filter-dialog"><div class="filter-dialog-head"><div><div class="eyebrow">LIBRARY FILTERS</div><h2>筛选与排序</h2></div><button id="close-filters" class="dialog-close" type="button" aria-label="关闭筛选">×</button></div><div id="mobile-filter-content"></div><button id="apply-filters" class="primary-btn filter-apply" type="button">查看结果</button></dialog>
+  <dialog id="mobile-actions-dialog" class="dialog mobile-actions-dialog"><div class="filter-dialog-head"><div><div class="eyebrow">QUICK ACTIONS</div><h2>更多操作</h2></div><button id="close-mobile-actions" class="dialog-close" type="button" aria-label="关闭更多操作">×</button></div><div class="mobile-actions-list"><button type="button" data-mobile-view="titles" class="secondary-btn">名称管理</button><button type="button" data-mobile-view="hidden" class="secondary-btn">已隐藏</button><button type="button" id="mobile-open-backup" class="secondary-btn">备份与恢复</button><button type="button" id="mobile-rescan" class="secondary-btn">重新扫描</button></div></dialog>
 
   <template id="card-template"><article class="book-card"><button class="card-select" aria-label="选择漫画">✓</button><button class="cover-button"><div class="cover-wrap"><img class="cover" loading="lazy"><span class="issue-badge hidden">!</span><span class="hidden-badge hidden">已隐藏</span></div><div class="card-meta"><div class="card-id"></div><h3 class="card-title"></h3><div class="card-source-title hidden"></div><div class="card-foot"><span class="stars"></span><span class="page-count"></span></div><div class="tag-line"></div></div></button></article></template>
   <script type="module" src="/src/app.js"></script>

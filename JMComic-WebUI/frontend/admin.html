@@ -9,14 +9,44 @@
 <body class="auth-page admin-page">
   <main class="auth-card admin-card">
     <div class="eyebrow">LOCAL ADMIN ONLY</div>
-    <h1>局域网设备管理</h1>
-    <p class="muted">此页面只允许从 Mac 本机打开。</p>
-    <section class="admin-pin-panel">
-      <div><span class="auth-label">当前一次性 PIN</span><strong id="admin-pin">读取中…</strong></div>
-      <button id="regenerate-pin" class="primary-btn">生成新 PIN</button>
+    <h1>远程连接与设备管理</h1>
+    <p class="muted">此页面只允许从 Mac 本机打开；管理功能不会暴露给 iPad 或 iPhone。</p>
+    <div id="admin-message" class="admin-message hidden" role="status"></div>
+
+    <section class="admin-section" aria-labelledby="service-heading">
+      <div class="admin-section-head">
+        <div><span class="auth-label">服务状态</span><h2 id="service-heading" class="admin-heading">网页连接范围</h2></div>
+        <span id="service-badge" class="status-badge">读取中…</span>
+      </div>
+      <dl class="admin-details">
+        <div><dt>当前监听</dt><dd id="listening-address">—</dd></div>
+        <div><dt>移动端地址</dt><dd id="lan-url">—</dd></div>
+        <div><dt>允许网段</dt><dd id="allowed-networks">—</dd></div>
+      </dl>
+      <div class="admin-mode-actions"><button id="start-lan" class="primary-btn admin-main-action hidden">启动局域网远程连接</button><button id="stop-lan" class="secondary-btn admin-main-action hidden">关闭远程连接</button></div>
+      <p id="lan-running" class="admin-running hidden">远程连接正在运行</p>
+      <p class="admin-note">仅切换本次运行，不会安装开机启动项。请勿在公共 Wi-Fi 使用，也不要配置路由器端口转发。</p>
     </section>
-    <section>
-      <h2 class="admin-heading">已配对设备</h2>
+
+    <section class="admin-section" aria-labelledby="capacity-heading">
+      <span class="auth-label">配对容量</span>
+      <h2 id="capacity-heading" class="admin-heading"><span id="active-device-count">0</span> / 最多 <span id="max-device-count">2</span> 台</h2>
+      <div class="capacity-form">
+        <label for="max-devices">最大有效设备数</label>
+        <input id="max-devices" class="auth-input" type="number" min="1" max="20" step="1" inputmode="numeric" value="2">
+        <button id="save-max-devices" class="secondary-btn">保存设备上限</button>
+      </div>
+    </section>
+
+    <section class="admin-section" aria-labelledby="pin-heading">
+      <div class="admin-pin-panel">
+        <div><span id="pin-heading" class="auth-label">当前一次性 PIN</span><strong id="admin-pin">读取中…</strong><p id="pin-note" class="admin-note">PIN 成功配对一次后立即失效。</p></div>
+        <button id="regenerate-pin" class="primary-btn">生成新 PIN</button>
+      </div>
+    </section>
+
+    <section class="admin-section" aria-labelledby="devices-heading">
+      <h2 id="devices-heading" class="admin-heading">已配对设备</h2>
       <div id="device-list" class="device-list"></div>
     </section>
     <a class="secondary-btn admin-home" href="/">返回书库</a>

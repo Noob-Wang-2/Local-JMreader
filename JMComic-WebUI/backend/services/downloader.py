@@ -9,10 +9,32 @@ from typing import Any, Callable
 
 from backend.config import CRAWLER_PYTHON, DOWNLOADS_DIR, OPTION_FILE
 from backend.services.scanner import parse_root_name
+from backend.services.download_lock import album_lock
 
 
 class DownloadCancelled(RuntimeError):
     pass
+
+
+CANCELLED_MESSAGE = "任务已取消，临时目录已保留"
+
+
+def download_album_with_cancellation(
+    download_album: Callable[..., Any],
+    is_cancelled: Callable[[], bool],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Normalize upstream worker aggregation into the WebUI cancellation state."""
+    try:
+        result = download_album(*args, **kwargs)
+    except Exception as error:
+        if is_cancelled():
+            raise DownloadCancelled(CANCELLED_MESSAGE) from error
+        raise
+    if is_cancelled():
+        raise DownloadCancelled(CANCELLED_MESSAGE)
+    return result
 
 
 def safe_folder_text(value: str, fallback: str) -> str:
@@ -42,10 +64,11 @@ class DownloaderService:
     def download(self, external_id: str, title: str, task_id: str, is_cancelled: Callable[[], bool], update: Callable[[float, str, int, int], None]) -> Path:
         if not CRAWLER_PYTHON.exists():
             raise RuntimeError(f"找不到 JM 下载器 Python：{CRAWLER_PYTHON}")
-        existing_dirs = [
-            path for path in DOWNLOADS_DIR.iterdir()
-            if path.is_dir() and not path.name.startswith(".") and parse_root_name(path.name)[0] == external_id
-        ]
+        with album_lock(DOWNLOADS_DIR, external_id):
+            return self._download_locked(external_id, title, task_id, is_cancelled, update)
+
+    def _download_locked(self, external_id: str, title: str, task_id: str, is_cancelled: Callable[[], bool], update: Callable[[float, str, int, int], None]) -> Path:
+        existing_dirs = [path for path in DOWNLOADS_DIR.iterdir() if path.is_dir() and not path.name.startswith(".") and parse_root_name(path.name)[0] == external_id]
         if existing_dirs:
             raise RuntimeError(f"JM{external_id} 已在书库，无需重复下载；如需重新下载请先人工处理现有目录")
         candidate_title = safe_folder_text(title, f"JM{external_id}")
@@ -67,16 +90,19 @@ class DownloaderService:
         option.download.threading.photo = 1
 
         service = self
+        expected_pages = 0
 
         class ProgressDownloader(jmcomic.JmDownloader):
             album_total = 0
 
             def before_album(self, album: Any) -> None:
+                nonlocal expected_pages
                 super().before_album(album)
                 try:
                     self.album_total = sum(len(photo) for photo in album)
                 except (TypeError, AttributeError):
                     self.album_total = 0
+                expected_pages = self.album_total
                 update(0, f"准备下载：{getattr(album, 'name', external_id)}", 0, self.album_total)
 
             def before_photo(self, photo: Any) -> None:
@@ -85,26 +111,45 @@ class DownloaderService:
 
             def before_image(self, image: Any, img_save_path: str) -> None:
                 if is_cancelled():
-                    raise DownloadCancelled("任务已取消，临时目录已保留")
+                    raise DownloadCancelled(CANCELLED_MESSAGE)
                 super().before_image(image, img_save_path)
-                update(0, Path(img_save_path).name, 0, 0)
+                cached = bool(getattr(image, "exists", False) and getattr(image, "cache", False))
+                update(0, Path(img_save_path).name, 1 if cached else 0, 0)
 
             def after_image(self, image: Any, img_save_path: str) -> None:
                 super().after_image(image, img_save_path)
-                update(0, Path(img_save_path).name, 1, 0)
+                if not bool(getattr(image, "exists", False) and getattr(image, "cache", False)):
+                    update(0, Path(img_save_path).name, 1, 0)
 
             def after_album(self, album: Any) -> None:
                 super().after_album(album)
                 update(1, "下载完成，正在检查目录", 0, self.album_total)
 
         jmcomic.JmModuleConfig.disable_jm_log()
-        jmcomic.download_album(external_id, option=option, downloader=ProgressDownloader, check_exception=True)
-        if is_cancelled():
-            raise DownloadCancelled("任务已取消，临时目录已保留")
+        download_album_with_cancellation(
+            jmcomic.download_album,
+            is_cancelled,
+            external_id,
+            option=option,
+            downloader=ProgressDownloader,
+            check_exception=True,
+        )
 
         image_files = [path for path in part_dir.rglob("*") if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}]
         if not image_files:
             raise RuntimeError("下载完成但临时目录没有图片，未进入正式书库")
+        try:
+            from PIL import Image
+
+            for image_path in image_files:
+                with Image.open(image_path) as image:
+                    image.verify()
+        except ImportError as error:
+            raise RuntimeError("缺少 Pillow，无法验证下载图片完整性") from error
+        except Exception as error:
+            raise RuntimeError(f"下载图片无法解码：{error}") from error
+        if expected_pages and len(image_files) != expected_pages:
+            raise RuntimeError(f"下载页数校验失败：预期 {expected_pages} 张，实际 {len(image_files)} 张")
         final_dir = DOWNLOADS_DIR / f"{external_id} {candidate_title}"
         if final_dir.exists():
             raise RuntimeError(f"JM{external_id} 正式目录已存在，临时目录已保留待人工处理：{part_dir.name}")

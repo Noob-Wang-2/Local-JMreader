@@ -168,6 +168,9 @@ class Scanner:
             if path.is_dir() and not path.name.startswith(".") and (changed_names is None or path.name in changed_names)
         ]
         current_relpaths: set[str] = set()
+        external_bindings: dict[str, str] = {}
+        for row in self.db.execute("SELECT external_id, root_relpath FROM library_items WHERE external_id IS NOT NULL").fetchall():
+            external_bindings.setdefault(str(row["external_id"]), str(row["root_relpath"]))
         added = changed = issues = 0
         for root in sorted(candidates, key=lambda item: item.name.casefold()):
             if is_cancelled and is_cancelled():
@@ -180,7 +183,20 @@ class Scanner:
             if before and before["fingerprint"] == current_fingerprint and not force and changed_names is None:
                 continue
             is_new = before is None
-            self._scan_one(root, relpath, aliases, current_modified, current_fingerprint, is_cancelled)
+            external_id, _title = parse_root_name(root.name)
+            duplicate = bool(external_id and external_bindings.get(external_id) not in {None, relpath})
+            self._scan_one(
+                root,
+                relpath,
+                aliases,
+                current_modified,
+                current_fingerprint,
+                is_cancelled,
+                item_id_override=safe_item_id(relpath, None) if duplicate else None,
+                extra_issues=[{"code": "duplicate_external_id", "message": f"JM 编号 {external_id} 与 {external_bindings[external_id]} 重复，需人工处理"}] if duplicate and external_id else None,
+            )
+            if external_id and not duplicate:
+                external_bindings[external_id] = relpath
             added += int(is_new)
             changed += int(not is_new)
             row = self.db.execute("SELECT issues_json FROM library_items WHERE root_relpath = ?", (relpath,)).fetchone()
@@ -191,19 +207,41 @@ class Scanner:
             raise ScanCancelled("任务已取消")
 
         if changed_names is None:
-            placeholders = ",".join("?" for _ in current_relpaths) or "''"
-            params = tuple(current_relpaths)
-            self.db.execute(f"DELETE FROM library_items WHERE root_relpath NOT IN ({placeholders})", params)
-            # FTS and pages/item_tags are removed by foreign keys only when item rows are deleted.
-            self.db.execute("DELETE FROM library_fts WHERE item_id NOT IN (SELECT id FROM library_items)")
+            # A scan is an observation, not permission to delete user metadata.
+            stored_count = int(self.db.execute("SELECT COUNT(*) AS count FROM library_items WHERE missing_count = 0").fetchone()["count"])
+            missing_guard = not current_relpaths and stored_count > 0
+            existing_rows = self.db.execute("SELECT id, root_relpath, missing_count, missing_at FROM library_items").fetchall()
+            for row in existing_rows:
+                root_exists = (self.downloads_dir / row["root_relpath"]).is_dir()
+                if root_exists:
+                    if row["missing_count"]:
+                        self.db.execute("UPDATE library_items SET missing_count=0, missing_at=NULL, updated_at=? WHERE id=?", (utc_now(), row["id"]))
+                    continue
+                next_count = int(row["missing_count"] or 0) + 1
+                self.db.execute(
+                    "UPDATE library_items SET missing_count=?, missing_at=COALESCE(missing_at, ?), updated_at=? WHERE id=?",
+                    (next_count, utc_now(), utc_now(), row["id"]),
+                )
+            if missing_guard:
+                self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_scan_guard', ?)", ("empty-root",))
         self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_scan_at', ?)", (utc_now(),))
         self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_scan_seconds', ?)", (f"{time.monotonic() - started:.3f}",))
         self.db.commit()
         return {"added": added, "changed": changed, "issues": issues, "seconds": round(time.monotonic() - started, 3)}
 
-    def _scan_one(self, root: Path, relpath: str, aliases: dict[str, tuple[str, str]], modified_ns: int, fingerprint: str, is_cancelled: Callable[[], bool] | None = None) -> None:
+    def _scan_one(
+        self,
+        root: Path,
+        relpath: str,
+        aliases: dict[str, tuple[str, str]],
+        modified_ns: int,
+        fingerprint: str,
+        is_cancelled: Callable[[], bool] | None = None,
+        item_id_override: str | None = None,
+        extra_issues: list[dict[str, str]] | None = None,
+    ) -> None:
         external_id, title = parse_root_name(root.name)
-        item_id = safe_item_id(relpath, external_id)
+        item_id = item_id_override or safe_item_id(relpath, external_id)
         now = utc_now()
         metadata = read_metadata(root, is_cancelled)
         author_text, auto_tags = extract_tags(title, metadata, aliases)
@@ -211,7 +249,7 @@ class Scanner:
             [path for path in iter_files(root, is_cancelled) if path.suffix.lower() in IMAGE_EXTENSIONS],
             key=lambda path: natural_path_key(path, root),
         )
-        issues: list[dict[str, str]] = []
+        issues: list[dict[str, str]] = list(extra_issues or [])
         if not pages:
             issues.append({"code": "empty_comic", "message": "没有找到可阅读的图片"})
         if any(path.parent == root for path in pages):
@@ -245,35 +283,50 @@ class Scanner:
                 unique_issues.append(issue)
                 seen_issue_keys.add(key)
 
-        cover_relpath = pages[0].relative_to(self.downloads_dir).as_posix() if pages else None
-        total_bytes = sum(path.stat().st_size for path in pages if path.exists())
-        check_cancelled(is_cancelled)
         existing = self.db.execute(
-            "SELECT created_at, hidden, issue_ignored, rating, note, display_title, display_title_source, display_title_updated_at, reading_direction, spread_cover_single, reading_layout, reading_layout_source, reading_layout_locked FROM library_items WHERE id = ?",
+            "SELECT created_at, hidden, issue_ignored, rating, note, display_title, display_title_source, display_title_updated_at, reading_direction, spread_cover_single, reading_layout, reading_layout_source, reading_layout_locked, cover_page_index, cover_source, cover_updated_at FROM library_items WHERE id = ?",
             (item_id,),
         ).fetchone()
+        manual_cover_index = None
+        if existing and existing["cover_source"] == "manual" and existing["cover_page_index"] is not None:
+            try:
+                candidate = int(existing["cover_page_index"])
+            except (TypeError, ValueError):
+                candidate = -1
+            if 0 <= candidate < len(pages):
+                manual_cover_index = candidate
+        selected_cover_index = manual_cover_index if manual_cover_index is not None else (0 if pages else None)
+        cover_page_index = manual_cover_index
+        cover_source = "manual" if manual_cover_index is not None else "auto"
+        cover_relpath = pages[selected_cover_index].relative_to(self.downloads_dir).as_posix() if selected_cover_index is not None else None
+        try:
+            cover_fingerprint = self.thumbnail_service.source_version(pages[selected_cover_index]) if self.thumbnail_service and selected_cover_index is not None else ""
+        except OSError:
+            cover_fingerprint = ""
+        total_bytes = sum(path.stat().st_size for path in pages if path.exists())
+        check_cancelled(is_cancelled)
         created_at = existing["created_at"] if existing else now
 
         with self.db.transaction() as connection:
             connection.execute(
                 """INSERT INTO library_items
                 (id, media_type, external_id, title, source_title, display_title, display_title_source, display_title_updated_at,
-                 reading_direction, spread_cover_single, reading_layout, reading_layout_source, reading_layout_locked, root_relpath, cover_relpath, added_at, modified_ns, fingerprint,
-                 page_count, file_count, total_bytes, author_text, metadata_json, issues_json, hidden,
-                 issue_ignored, rating, note, created_at, updated_at)
-                VALUES (?, ?, ?,  ?, ?, ?,  ?, ?, ?,  ?, ?, ?,  ?, ?, ?,  ?, ?, ?,  ?, ?, ?,  ?, ?, ?,  ?, ?, ?, ?, ?, ?)
+                 reading_direction, spread_cover_single, reading_layout, reading_layout_source, reading_layout_locked, root_relpath, cover_relpath, cover_page_index, cover_source, cover_updated_at, added_at, modified_ns, fingerprint,
+                 page_count, file_count, total_bytes, cover_fingerprint, author_text, metadata_json, issues_json, hidden,
+                 issue_ignored, missing_count, missing_at, rating, note, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                  external_id=excluded.external_id, title=excluded.title, source_title=excluded.source_title, root_relpath=excluded.root_relpath,
-                 cover_relpath=excluded.cover_relpath, modified_ns=excluded.modified_ns, fingerprint=excluded.fingerprint, page_count=excluded.page_count,
-                 file_count=excluded.file_count, total_bytes=excluded.total_bytes, author_text=excluded.author_text,
+                 cover_relpath=excluded.cover_relpath, cover_page_index=excluded.cover_page_index, cover_source=excluded.cover_source, cover_updated_at=COALESCE(library_items.cover_updated_at, excluded.cover_updated_at), modified_ns=excluded.modified_ns, fingerprint=excluded.fingerprint, page_count=excluded.page_count,
+                 file_count=excluded.file_count, total_bytes=excluded.total_bytes, cover_fingerprint=excluded.cover_fingerprint, author_text=excluded.author_text,
                  metadata_json=excluded.metadata_json, issues_json=excluded.issues_json, updated_at=excluded.updated_at""",
                 (item_id, "comic", external_id, title, title, existing["display_title"] if existing else "", existing["display_title_source"] if existing else "original",
                  existing["display_title_updated_at"] if existing else None, existing["reading_direction"] if existing else "inherit",
                  existing["spread_cover_single"] if existing else 1, existing["reading_layout"] if existing else "paged",
                  existing["reading_layout_source"] if existing else "auto", existing["reading_layout_locked"] if existing else 0,
-                 relpath, cover_relpath, now, modified_ns, fingerprint, len(pages), len(pages), total_bytes,
+                 relpath, cover_relpath, cover_page_index, cover_source, existing["cover_updated_at"] if existing else None, now, modified_ns, fingerprint, len(pages), len(pages), total_bytes, cover_fingerprint,
                  author_text, self.db.json(metadata), self.db.json(unique_issues), existing["hidden"] if existing else 0,
-                 existing["issue_ignored"] if existing else 0, existing["rating"] if existing else 0, existing["note"] if existing else "", created_at, now),
+                 existing["issue_ignored"] if existing else 0, 0, None, existing["rating"] if existing else 0, existing["note"] if existing else "", created_at, now),
             )
             connection.execute("DELETE FROM pages WHERE item_id = ?", (item_id,))
             connection.executemany(
@@ -296,6 +349,6 @@ class Scanner:
 
         if self.thumbnail_service and pages:
             try:
-                self.thumbnail_service.ensure_thumbnail(item_id, pages[0], modified_ns)
+                self.thumbnail_service.ensure_thumbnail(item_id, pages[selected_cover_index], cover_fingerprint)
             except Exception:
                 pass

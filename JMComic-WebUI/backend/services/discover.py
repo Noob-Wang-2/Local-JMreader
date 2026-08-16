@@ -3,6 +3,7 @@ from __future__ import annotations
 import random
 import os
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,8 @@ class OnlineDiscoverService:
         jmcomic.JmModuleConfig.disable_jm_log()
         os.environ["JM_DOWNLOAD_DIR"] = str(DOWNLOADS_DIR)
         option = jmcomic.create_option_by_file(str(OPTION_FILE))
-        option.client.retry_times = 1
-        option.client.postman.meta_data.timeout = 10
+        option.client.retry_times = 0
+        option.client.postman.meta_data.timeout = 3
         return option.new_jm_client()
 
     def _recent_or_blocked_ids(self) -> set[str]:
@@ -86,6 +87,7 @@ class OnlineDiscoverService:
 
         # The JM client is not shared between concurrent requests because the
         # crawler's internal cache/client state is mutable.
+        deadline = time.monotonic() + 20
         with self._lock:
             client = self._load_client()
             results: list[dict[str, Any]] = []
@@ -116,6 +118,8 @@ class OnlineDiscoverService:
                 }
 
             for external_id in random_ids:
+                if time.monotonic() >= deadline:
+                    break
                 blocked.add(external_id)
                 item = resolve_one(external_id)
                 if item:
@@ -123,6 +127,8 @@ class OnlineDiscoverService:
 
             replacement_attempts = 0
             while len(results) < 3 and replacement_attempts < 12:
+                if time.monotonic() >= deadline:
+                    break
                 replacement_attempts += 1
                 candidate = str(random.randint(MIN_JM_ID, MAX_JM_ID))
                 if candidate in blocked:

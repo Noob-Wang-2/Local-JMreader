@@ -4,11 +4,15 @@ import hashlib
 import ipaddress
 import hmac
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
+import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -21,11 +25,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from backend.config import ALLOWED_NETWORKS, AUTH_DIR, BACKUP_DIR, CRAWLER_PYTHON, DATA_DIR, DISCOVER_COVER_DIR, DOWNLOADS_DIR, EXPORTS_DIR, HOST, OPTION_FILE, PORT, THUMBNAIL_DIR, WEBUI_DIR, ensure_directories
+from backend.config import ALLOWED_NETWORKS, AUTH_DIR, BACKUP_DIR, CRAWLER_PYTHON, DATA_DIR, DISCOVER_COVER_DIR, DOWNLOADS_DIR, EXPORTS_DIR, HOST, LOG_DIR, OPTION_FILE, PORT, THUMBNAIL_DIR, WEBUI_DIR, ensure_directories
 from backend.database import Database
 from backend.platform_support import reveal_command
-from backend.services.auth import AuthService, COOKIE_NAME
+from backend.services.auth import AuthService, COOKIE_NAME, DeviceCapacityError
 from backend.services.downloader import DownloaderService, DownloadCancelled
+from backend.services.instance_lock import DataDirectoryLock, InstanceAlreadyRunning
 from backend.services.discover import OnlineDiscoverService
 from backend.services.exporter import ExportError, export_7z, find_7z
 from backend.services.scanner import ScanCancelled, Scanner, parse_root_name, utc_now
@@ -45,6 +50,61 @@ TITLE_IMPORT_CACHE_LIMIT = 20
 BACKUP_TABLES = ("library_items", "pages", "reading_progress", "tags", "item_tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta")
 BACKUP_REQUIRED_TABLES = frozenset(BACKUP_TABLES) - {"reading_progress"}
 BACKUP_DELETE_ORDER = ("item_tags", "reading_progress", "pages", "library_items", "tags", "aliases", "tasks", "recommendations", "actions", "title_import_logs", "meta")
+LAN_RESTART_SCRIPT = WEBUI_DIR / "scripts" / "restart-as-lan.sh"
+LOCAL_RESTART_SCRIPT = WEBUI_DIR / "scripts" / "restart-as-local.sh"
+LOGGER = logging.getLogger("jm-webui")
+
+
+class LanAddressError(RuntimeError):
+    """No safe RFC1918 address is available for LAN startup."""
+
+
+class LanRestartConflict(RuntimeError):
+    """The current process cannot safely restart as a LAN service."""
+
+
+def private_ipv4(value: str) -> str | None:
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    private_ranges = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+    return str(address) if isinstance(address, ipaddress.IPv4Address) and any(address in network for network in private_ranges) else None
+
+
+def command_output(arguments: list[str]) -> str:
+    try:
+        result = subprocess.run(arguments, check=False, capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def discover_lan_ipv4() -> tuple[str, str]:
+    explicit = os.getenv("JM_WEBUI_LAN_IP", "").strip()
+    if explicit:
+        address = private_ipv4(explicit)
+        if not address:
+            raise LanAddressError("JM_WEBUI_LAN_IP 必须是 RFC1918 私有 IPv4 地址")
+        return address, "environment"
+
+    route = command_output(["/sbin/route", "-n", "get", "default"])
+    match = re.search(r"^\s*interface:\s*(\S+)", route, re.MULTILINE)
+    default_interface = match.group(1) if match else ""
+    candidates = ([default_interface] if default_interface else []) + [f"en{index}" for index in range(10)]
+    seen: set[str] = set()
+    for interface in candidates:
+        if not interface or interface in seen or interface.startswith("utun"):
+            continue
+        seen.add(interface)
+        address = private_ipv4(command_output(["/usr/sbin/ipconfig", "getifaddr", interface]))
+        if address:
+            return address, interface
+    raise LanAddressError("没有找到可用的私有局域网 IPv4，请连接家庭 Wi-Fi 后重试")
 
 
 def json_default(value: Any) -> Any:
@@ -71,10 +131,18 @@ class App:
         self.thumbnail_service = ThumbnailService(THUMBNAIL_DIR)
         self.scanner = Scanner(self.db, DOWNLOADS_DIR, self.thumbnail_service)
         self.tasks = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jm-webui")
+        self.scan_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jm-scan")
         self.export_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jm-export")
         self.download_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jm-download")
         self.task_events: dict[str, threading.Event] = {}
         self.task_lock = threading.Lock()
+        self.progress_lock = threading.Lock()
+        self.scan_request_lock = threading.Lock()
+        self.scan_task_id: str | None = None
+        self.scan_request: dict[str, Any] | None = None
+        self.maintenance_mode = False
+        self.lan_restart_lock = threading.Lock()
+        self.lan_restart_pending = False
         self.maintenance_lock = threading.RLock()
         self.title_imports: dict[str, dict[str, Any]] = {}
         self.title_import_lock = threading.Lock()
@@ -104,14 +172,30 @@ class App:
         self.db.commit()
 
     def start_scan(self, changed_names: set[str] | None = None, force: bool = False) -> str:
-        task_id = self.create_task("scan", {"changed_names": sorted(changed_names) if changed_names else None, "force": force})
-        self.tasks.submit(self._run_scan, task_id, changed_names, force)
+        with self.scan_request_lock:
+            if self.scan_task_id:
+                request = self.scan_request or {"changed_names": None, "force": False}
+                if request["changed_names"] is None or changed_names is None:
+                    request["changed_names"] = None
+                else:
+                    request["changed_names"] = set(request["changed_names"]) | set(changed_names)
+                request["force"] = bool(request["force"] or force)
+                self.scan_request = request
+                self.db.execute("UPDATE tasks SET params_json=?, updated_at=? WHERE id=?", (self.db.json({"changed_names": sorted(request["changed_names"]) if request["changed_names"] is not None else None, "force": request["force"]}), utc_now(), self.scan_task_id))
+                self.db.commit()
+                return self.scan_task_id
+            task_id = self.create_task("scan", {"changed_names": sorted(changed_names) if changed_names else None, "force": force})
+            self.scan_task_id = task_id
+            self.scan_request = {"changed_names": set(changed_names) if changed_names else None, "force": force}
+        self.scan_tasks.submit(self._run_scan, task_id)
         return task_id
 
     def incremental_scan(self, changed_names: set[str]) -> None:
         self.start_scan(changed_names)
 
     def create_task(self, kind: str, params: dict[str, Any]) -> str:
+        if getattr(self, "maintenance_mode", False):
+            raise RuntimeError("服务正在切换模式，请稍后重试")
         task_id = uuid.uuid4().hex
         now = utc_now()
         with self.maintenance_lock:
@@ -129,8 +213,9 @@ class App:
             return
         fields["updated_at"] = utc_now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        self.db.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", tuple(fields.values()) + (task_id,))
-        self.db.commit()
+        with getattr(self, "progress_lock", threading.Lock()):
+            self.db.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", tuple(fields.values()) + (task_id,))
+            self.db.commit()
 
     def mark_running(self, task_id: str) -> bool:
         cursor = self.db.execute(
@@ -147,6 +232,15 @@ class App:
     def finish_task(self, task_id: str) -> None:
         with self.task_lock:
             self.task_events.pop(task_id, None)
+        try:
+            row = self.db.execute("SELECT kind FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row and row["kind"] == "scan":
+                self.db.execute(
+                    "DELETE FROM tasks WHERE kind='scan' AND status IN ('completed', 'cancelled') AND id NOT IN (SELECT id FROM tasks WHERE kind='scan' ORDER BY created_at DESC LIMIT 20)"
+                )
+                self.db.commit()
+        except Exception:
+            LOGGER.exception("清理扫描任务历史失败 task=%s", task_id)
 
     def recover_interrupted_tasks(self) -> int:
         cursor = self.db.execute(
@@ -157,18 +251,44 @@ class App:
         self.db.commit()
         return cursor.rowcount
 
-    def _run_scan(self, task_id: str, changed_names: set[str] | None, force: bool = False) -> None:
+    def _run_scan(self, task_id: str, initial_changed_names: set[str] | None = None, initial_force: bool = False) -> None:
         try:
             if not self.mark_running(task_id):
                 return
             event = self.task_event(task_id)
-            result = self.scanner.scan(changed_names, force=force, is_cancelled=event.is_set)
-            self.update_task(task_id, status="completed", progress=1, current_file=f"新增 {result['added']} · 更新 {result['changed']} · 问题 {result['issues']}", finished_at=utc_now())
+            while True:
+                scan_lock = getattr(self, "scan_request_lock", None)
+                if scan_lock:
+                    with scan_lock:
+                        request = self.scan_request or {"changed_names": initial_changed_names, "force": initial_force}
+                        self.scan_request = None
+                else:
+                    request = {"changed_names": initial_changed_names, "force": initial_force}
+                    initial_changed_names = None
+                    initial_force = False
+                changed_names = request["changed_names"]
+                force = bool(request["force"])
+                result = self.scanner.scan(changed_names, force=force, is_cancelled=event.is_set)
+                if scan_lock:
+                    with scan_lock:
+                        pending = self.scan_request
+                else:
+                    pending = None
+                if pending:
+                    self.update_task(task_id, current_file="合并后续扫描请求…", progress=0)
+                    continue
+                self.update_task(task_id, status="completed", progress=1, current_file=f"新增 {result['added']} · 更新 {result['changed']} · 问题 {result['issues']}", finished_at=utc_now())
+                break
         except ScanCancelled as error:
             self.update_task(task_id, status="cancelled", error=str(error), finished_at=utc_now())
         except Exception as error:
             self.update_task(task_id, status="failed", error=str(error), finished_at=utc_now())
         finally:
+            scan_lock = getattr(self, "scan_request_lock", None)
+            if scan_lock:
+                with scan_lock:
+                    self.scan_task_id = None
+                    self.scan_request = None
             self.finish_task(task_id)
             self.db.close()
 
@@ -192,7 +312,7 @@ class App:
                 rows.append((row["root_relpath"], root))
             if not rows:
                 raise ExportError("没有找到可导出的漫画")
-            destination = EXPORTS_DIR / f"JM-library-{datetime.now().strftime('%Y%m%d-%H%M%S')}.7z"
+            destination = EXPORTS_DIR / f"JM-library-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex[:8]}.7z"
             event = self.task_event(task_id)
             export_7z(rows, destination, event.is_set, lambda progress, current: self.update_task(task_id, progress=progress, current_file=current))
             self.update_task(task_id, status="completed", progress=1, artifact_path=str(destination), finished_at=utc_now())
@@ -339,15 +459,130 @@ class App:
             value = value[2:].strip()
         return value if re.fullmatch(r"\d{1,8}", value) else None
 
+    def service_status(self, server: ThreadingHTTPServer) -> dict[str, Any]:
+        listening_host = str(server.server_address[0])
+        port = int(server.server_address[1])
+        mode = "lan" if listening_host in {"0.0.0.0", "::"} else "local"
+        try:
+            lan_ip, _interface = discover_lan_ipv4()
+        except LanAddressError:
+            lan_ip = None
+        return {
+            "mode": mode,
+            "listening_host": listening_host,
+            "port": port,
+            "lan_ip": lan_ip,
+            "lan_url": f"http://{lan_ip}:{port}" if lan_ip else None,
+            "allowed_networks": [str(network) for network in self.allowed_networks],
+            "platform": sys.platform,
+            "lan_restart_supported": sys.platform == "darwin" and LAN_RESTART_SCRIPT.is_file(),
+        }
+
+    def active_download_count(self) -> int:
+        row = self.db.execute(
+            "SELECT COUNT(*) AS count FROM tasks WHERE kind='download' AND status IN ('waiting', 'running')"
+        ).fetchone()
+        return int(row["count"] if row else 0)
+
+    def active_task_count(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) AS count FROM tasks WHERE status IN ('waiting', 'running')").fetchone()
+        return int(row["count"] if row else 0)
+
+    def _request_service_restart(self, server: ThreadingHTTPServer, script: Path, target_mode: str) -> tuple[int, dict[str, Any]]:
+        status = self.service_status(server)
+        if (target_mode == "lan" and status["mode"] == "lan") or (target_mode == "local" and status["mode"] == "local"):
+            return 200, {"ok": True, "restarting": False, "message": "目标连接模式已经在运行", "service": status}
+        with self.lan_restart_lock:
+            if self.lan_restart_pending:
+                raise LanRestartConflict("局域网切换已在进行，请稍候")
+            active = self.active_task_count()
+            if active:
+                raise LanRestartConflict(f"仍有 {active} 个后台任务正在运行或等待，请先等待完成或取消")
+            if not script.is_file():
+                raise RuntimeError("缺少服务切换辅助脚本")
+            self.maintenance_mode = True
+            environment = os.environ.copy()
+            try:
+                if target_mode == "lan":
+                    lan_ip, _interface = discover_lan_ipv4()
+                else:
+                    lan_ip = None
+            except Exception:
+                self.maintenance_mode = False
+                raise
+            if target_mode == "lan":
+                environment["JM_WEBUI_LAN_IP"] = lan_ip
+                environment["JM_WEBUI_PORT"] = str(server.server_address[1])
+                target_url = f"http://{lan_ip}:{server.server_address[1]}"
+            else:
+                environment.pop("JM_WEBUI_HOST", None)
+                environment.pop("JM_WEBUI_ALLOWED_NETWORKS", None)
+                environment["JM_WEBUI_PORT"] = str(server.server_address[1])
+                target_url = f"http://127.0.0.1:{server.server_address[1]}"
+            log_path = LOG_DIR / "service-switch.log"
+            try:
+                with log_path.open("ab") as log_handle:
+                    subprocess.Popen(
+                        [str(script), str(os.getpid())],
+                        cwd=str(WEBUI_DIR),
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=log_handle,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+            except OSError as error:
+                self.maintenance_mode = False
+                raise RuntimeError(f"无法启动服务切换辅助脚本：{error}") from error
+            self.lan_restart_pending = True
+        threading.Thread(target=self._shutdown_after_response, args=(server,), daemon=True, name="jm-service-restart").start()
+        return 202, {
+            "ok": True,
+            "restarting": True,
+            "message": "正在切换连接模式",
+            "service_url": target_url,
+            "lan_url": target_url if target_mode == "lan" else None,
+        }
+
+    def request_lan_restart(self, server: ThreadingHTTPServer) -> tuple[int, dict[str, Any]]:
+        return self._request_service_restart(server, LAN_RESTART_SCRIPT, "lan")
+
+    def request_local_restart(self, server: ThreadingHTTPServer) -> tuple[int, dict[str, Any]]:
+        return self._request_service_restart(server, LOCAL_RESTART_SCRIPT, "local")
+
+    @staticmethod
+    def _shutdown_after_response(server: ThreadingHTTPServer) -> None:
+        time.sleep(0.35)
+        server.shutdown()
+
     def find_album_dir(self, external_id: str) -> Path | None:
-        """Existing formal-library or .incoming dir for this id (duplicate guard)."""
-        for base in (DOWNLOADS_DIR, DOWNLOADS_DIR / ".incoming"):
-            if not base.is_dir():
-                continue
-            for path in base.iterdir():
-                if path.is_dir() and parse_root_name(path.name)[0] == external_id:
+        """Return only a formal-library directory for this id."""
+        if DOWNLOADS_DIR.is_dir():
+            for path in DOWNLOADS_DIR.iterdir():
+                if path.is_dir() and not path.name.startswith(".") and parse_root_name(path.name)[0] == external_id:
                     return path
         return None
+
+    def list_incoming(self) -> list[dict[str, Any]]:
+        incoming = DOWNLOADS_DIR / ".incoming"
+        if not incoming.is_dir():
+            return []
+        result: list[dict[str, Any]] = []
+        for path in sorted(incoming.iterdir(), key=lambda item: item.stat().st_mtime_ns if item.exists() else 0, reverse=True):
+            if not path.is_dir() or not path.name.endswith(".part") or path.name.startswith("."):
+                continue
+            match = re.match(r"^(\d+)\s", path.name)
+            size = sum(child.stat().st_size for child in path.rglob("*") if child.is_file())
+            modified = max((child.stat().st_mtime for child in path.rglob("*")), default=path.stat().st_mtime)
+            if size < 1024 * 1024:
+                size_label = f"{max(1, round(size / 1024))} KB"
+            elif size < 1024 * 1024 * 1024:
+                size_label = f"{size / 1024 / 1024:.1f} MB"
+            else:
+                size_label = f"{size / 1024 / 1024 / 1024:.2f} GB"
+            result.append({"external_id": match.group(1) if match else "", "name": path.name, "size": size, "size_label": size_label, "modified_at": datetime.fromtimestamp(modified).strftime("%Y-%m-%d %H:%M:%S"), "retryable": True})
+        return result
 
     def fetch_album_title(self, external_id: str) -> str:
         """Best-effort online title lookup (short timeout); empty string on failure."""
@@ -380,6 +615,51 @@ class App:
         content = " ".join([item_id, row["title"], row["source_title"] or "", row["display_title"] or "", row["root_relpath"], row["external_id"] or "", row["note"], row["author_text"]] + [f"{tag['name']} {tag['canonical_name']}" for tag in tags])
         self.db.execute("DELETE FROM library_fts WHERE item_id = ?", (item_id,))
         self.db.execute("INSERT INTO library_fts(item_id, content) VALUES (?, ?)", (item_id, content))
+
+    def update_cover(self, item_id: str, page_number: Any) -> dict[str, Any]:
+        """Change the WebUI cover page without touching the read-only library."""
+        item = self.db.execute("SELECT * FROM library_items WHERE id = ?", (item_id,)).fetchone()
+        if not item:
+            raise ValueError("找不到漫画")
+
+        if page_number in (None, ""):
+            page_index = 0
+            cover_source = "auto"
+        else:
+            if isinstance(page_number, bool):
+                raise ValueError("封面页码必须是正整数")
+            try:
+                page_number = int(str(page_number).strip())
+            except (TypeError, ValueError) as error:
+                raise ValueError("封面页码必须是正整数") from error
+            if page_number < 1:
+                raise ValueError("封面页码必须是正整数")
+            page_index = page_number - 1
+            cover_source = "manual"
+
+        page = self.db.execute(
+            "SELECT page_index, relpath FROM pages WHERE item_id = ? AND page_index = ?",
+            (item_id, page_index),
+        ).fetchone()
+        if not page:
+            raise ValueError(f"封面页码必须在 1–{item['page_count']} 范围内")
+        source = (DOWNLOADS_DIR / page["relpath"]).resolve()
+        if not self.is_allowed_library_path(source) or not source.is_file():
+            raise ValueError("对应页面文件不可用")
+        try:
+            cover_fingerprint = self.thumbnail_service.source_version(source)
+            self.thumbnail_service.ensure_thumbnail(item_id, source, cover_fingerprint)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ValueError(f"无法生成封面缩略图：{error}") from error
+
+        now = utc_now()
+        self.db.execute(
+            "UPDATE library_items SET cover_relpath=?, cover_page_index=?, cover_source=?, cover_fingerprint=?, cover_updated_at=?, updated_at=? WHERE id=?",
+            (page["relpath"], None if cover_source == "auto" else page_index, cover_source, cover_fingerprint, now, now, item_id),
+        )
+        self.db.commit()
+        saved = self.db.execute("SELECT * FROM library_items WHERE id = ?", (item_id,)).fetchone()
+        return self.item_json(saved)
 
     def default_reading_direction(self) -> str:
         row = self.db.execute("SELECT value FROM meta WHERE key = 'default_reading_direction'").fetchone()
@@ -518,12 +798,21 @@ class App:
         value["reading_layout"] = value.get("reading_layout") if value.get("reading_layout") in {"paged", "vertical"} else "paged"
         value["reading_layout_source"] = value.get("reading_layout_source") if value.get("reading_layout_source") in {"auto", "manual"} else "auto"
         value["reading_layout_locked"] = bool(value.get("reading_layout_locked", 0))
+        value["cover_source"] = value.get("cover_source") if value.get("cover_source") in {"auto", "manual"} else "auto"
+        cover_index = value.get("cover_page_index")
+        try:
+            cover_index = int(cover_index) if cover_index is not None else None
+        except (TypeError, ValueError):
+            cover_index = None
+        value["cover_page_index"] = cover_index
+        value["cover_page_number"] = cover_index + 1 if cover_index is not None else (1 if int(value.get("page_count") or 0) else None)
+        value["missing"] = bool(value.get("missing_count", 0))
         value["default_reading_direction"] = self.default_reading_direction()
         value["effective_reading_direction"] = value.get("reading_direction") if value.get("reading_direction") in {"ltr", "rtl"} else value["default_reading_direction"]
         value["issues"] = json.loads(value.pop("issues_json", "[]"))
         value["metadata"] = json.loads(value.pop("metadata_json", "{}"))
         value["tags"] = self.item_tags(value["id"])
-        value["thumbnail_url"] = f"/media/thumb/{quote(value['id'], safe='')}"
+        value["thumbnail_url"] = f"/media/thumb/{quote(value['id'], safe='')}?v={quote(str(value.get('cover_fingerprint') or value.get('modified_ns') or '0'), safe='')}"
         value["rating_label"] = {0: "未评分", 1: "1 星", 2: "2 星", 3: "3 星", 4: "4 星", 5: "5 星", 6: "5 星+"}.get(value.get("rating", 0), "未评分")
         if include_pages:
             page_rows = self.db.execute("SELECT page_index, relpath, file_size FROM pages WHERE item_id = ? ORDER BY page_index", (value["id"],)).fetchall()
@@ -542,7 +831,7 @@ class App:
                         book_title = f"{book_match.group(1)} · {book_match.group(2).strip()}" if book_match else book_id
                     books[book_id] = {"id": book_id, "title": book_title, "page_start": page["page_index"], "page_count": 0}
                 books[book_id]["page_count"] += 1
-                page_values.append({"page_index": page["page_index"], "file_size": page["file_size"], "book_id": book_id, "url": f"/media/page/{quote(value['id'], safe='')}/{page['page_index']}"})
+                page_values.append({"page_index": page["page_index"], "file_size": page["file_size"], "book_id": book_id, "url": f"/media/page/{quote(value['id'], safe='')}/{page['page_index']}", "thumbnail_url": f"/media/page-thumb/{quote(value['id'], safe='')}/{page['page_index']}"})
             value["pages"] = page_values
             value["books"] = list(books.values())
         return value
@@ -627,6 +916,9 @@ class App:
         path = BACKUP_DIR / f"library-backup-{timestamp}.json"
         with self.db.transaction() as connection:
             tables = {table: [as_dict(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()] for table in BACKUP_TABLES}
+        # Pairing capacity is device-local security state. A normal library
+        # backup must not roll it back while the current paired devices remain.
+        tables["meta"] = [row for row in tables["meta"] if row.get("key") != "max_paired_devices"]
         checksum_source = json.dumps(tables, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=json_default)
         payload = {
             "version": 2,
@@ -678,11 +970,15 @@ class App:
             active = self.db.execute("SELECT COUNT(*) AS count FROM tasks WHERE status IN ('waiting', 'running')").fetchone()["count"]
             if active:
                 raise ValueError("仍有后台任务运行，完成或取消后才能恢复备份")
+            current_max_devices = self.auth.max_devices() if hasattr(self, "auth") else None
+            pre_restore = self.backup()
             with self.db.transaction() as connection:
                 for table in BACKUP_DELETE_ORDER:
                     connection.execute(f"DELETE FROM {table}")
                 for table in BACKUP_TABLES:
                     rows = [dict(row) for row in tables.get(table, [])]
+                    if table == "meta":
+                        rows = [row for row in rows if row.get("key") != "max_paired_devices"]
                     for row in rows:
                         if table == "tasks" and row.get("status") in {"waiting", "running"}:
                             row.update(status="failed", error="备份恢复后任务不会自动续跑，请重试", finished_at=utc_now(), updated_at=utc_now())
@@ -693,12 +989,17 @@ class App:
                         raise ValueError(f"备份表 {table} 的字段不一致")
                     placeholders = ",".join("?" for _ in columns)
                     connection.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES ({placeholders})", [tuple(row.get(column) for column in columns) for row in rows])
+                if current_max_devices is not None:
+                    connection.execute("INSERT INTO meta(key, value) VALUES('max_paired_devices', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(current_max_devices),))
                 connection.execute("DELETE FROM library_fts")
                 for row in connection.execute("SELECT id, title, source_title, display_title, root_relpath, external_id, note, author_text FROM library_items").fetchall():
                     tags = connection.execute("SELECT t.name, t.canonical_name FROM tags t JOIN item_tags it ON it.tag_id=t.id WHERE it.item_id=?", (row["id"],)).fetchall()
                     content = " ".join([row["id"], row["title"], row["source_title"] or "", row["display_title"] or "", row["root_relpath"], row["external_id"] or "", row["note"], row["author_text"]] + [f"{tag['name']} {tag['canonical_name']}" for tag in tags])
                     connection.execute("INSERT INTO library_fts(item_id, content) VALUES (?, ?)", (row["id"], content))
-        return {"created_at": payload.get("created_at"), "version": payload.get("version"), "summary": payload.get("summary", {})}
+        scan_task = None
+        if hasattr(self, "start_scan") and hasattr(self, "scan_request_lock"):
+            scan_task = self.start_scan(force=True)
+        return {"created_at": payload.get("created_at"), "version": payload.get("version"), "summary": payload.get("summary", {}), "pre_restore_backup": pre_restore.get("path"), "scan_task_id": scan_task}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -709,7 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.app  # type: ignore[attr-defined]
 
     def log_message(self, format: str, *args: Any) -> None:
-        return
+        LOGGER.info("%s - %s", self.address_string(), format % args)
 
     def finish(self) -> None:
         try:
@@ -760,8 +1061,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def origin_valid(self) -> bool:
         origin = self.headers.get("Origin", "")
+        host_header = self.headers.get("Host", "")
         parsed = urlparse(origin)
-        return bool(origin and parsed.scheme in {"http", "https"} and parsed.netloc == self.headers.get("Host", ""))
+        if not origin or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return False
+        try:
+            host = urlparse(f"//{host_header}")
+            host_port = host.port
+            origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            service_port = int(self.server.server_address[1])
+        except (TypeError, ValueError):
+            return False
+        if host_port != service_port or origin_port != service_port:
+            return False
+        host_name = host.hostname.lower() if host.hostname else ""
+        origin_name = parsed.hostname.lower()
+        if host_name != origin_name or not self._trusted_host(host_name):
+            return False
+        return True
+
+    def _trusted_host(self, hostname: str) -> bool:
+        if hostname == "localhost":
+            return True
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            return False
+        if address.is_loopback:
+            return True
+        return any(address.version == network.version and address in network for network in self.app.allowed_networks)
+
+    @staticmethod
+    def normalized_path(path: str) -> str:
+        decoded = unquote(path.split("?", 1)[0])
+        return "/" + posixpath.normpath("/" + decoded.lstrip("/")).lstrip("/")
 
     def csrf_valid(self) -> bool:
         supplied = self.headers.get("X-CSRF-Token", "")
@@ -773,21 +1106,29 @@ class Handler(BaseHTTPRequestHandler):
     def route_is_public(self, path: str) -> bool:
         return path in {"/pair.html", "/src/pair.js", "/styles.css", "/manifest.webmanifest", "/api/auth/status", "/api/auth/pair"} or path.startswith("/icons/")
 
+    def route_is_admin(self, path: str) -> bool:
+        normalized = "/" + posixpath.normpath("/" + path.lstrip("/")).lstrip("/")
+        return normalized.startswith("/api/auth/admin/") or normalized in {"/admin.html", "/src/admin.js"}
+
     def authorize(self, path: str, write: bool = False) -> bool:
+        path = self.normalized_path(path)
         if not self.network_allowed():
             self.send_error_json("当前设备不在允许的局域网范围内", 403)
             return False
+        # Normalize once and check admin paths before the public icon prefix.
+        # This prevents /icons/../admin.html from becoming public.
+        if self.route_is_admin(path):
+            if not self.is_loopback():
+                self.send_error_json("设备管理仅允许从 Mac 本机打开", 403)
+                return False
+            if write and (not self.origin_valid() or not self.csrf_valid()):
+                self.send_error_json("Mac 本机管理请求缺少有效的来源或 CSRF 凭证", 403)
+                return False
+            return True
         if self.route_is_public(path):
             if write and not self.origin_valid():
                 self.send_error_json("请求来源校验失败", 403)
                 return False
-            return True
-        if path.startswith("/api/auth/admin/") and self.is_loopback():
-            if write and not self.origin_valid():
-                self.send_error_json("请求来源校验失败", 403)
-                return False
-            return True
-        if path in {"/admin.html", "/src/admin.js"} and self.is_loopback():
             return True
         if self.is_loopback():
             if write and (not self.origin_valid() or not self.csrf_valid()):
@@ -870,8 +1211,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.static_get(parsed.path)
         except ValueError as error:
             self.send_error_json(str(error), 400)
-        except Exception as error:
-            self.send_error_json(str(error), 500)
+        except Exception:
+            LOGGER.exception("GET 请求失败 path=%s", self.path)
+            self.send_error_json("服务暂时无法完成请求", 500)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -884,8 +1226,9 @@ class Handler(BaseHTTPRequestHandler):
             self.api_post(parsed.path)
         except ValueError as error:
             self.send_error_json(str(error), 400)
-        except Exception as error:
-            self.send_error_json(str(error), 500)
+        except Exception:
+            LOGGER.exception("POST 请求失败 path=%s", self.path)
+            self.send_error_json("服务暂时无法完成请求", 500)
 
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
@@ -895,6 +1238,11 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path.startswith("/api/library/"):
                 item_id = unquote(parsed.path.rsplit("/", 1)[-1])
                 data = self.body_json()
+                if "cover_page" in data:
+                    if len(data) != 1:
+                        raise ValueError("封面页码需要单独保存")
+                    self.send_json(self.app.update_cover(item_id, data["cover_page"]))
+                    return
                 allowed = {"note", "rating", "hidden", "issue_ignored", "reading_direction", "spread_cover_single", "display_title", "reading_layout", "reading_layout_locked"}
                 updates = {key: data[key] for key in allowed if key in data}
                 if "rating" in updates:
@@ -906,6 +1254,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("评分必须是 0–6 的整数")
                 if "note" in updates:
                     updates["note"] = str(updates["note"])[:4000]
+                for boolean_field, label in (("hidden", "隐藏"), ("issue_ignored", "问题忽略")):
+                    if boolean_field in updates:
+                        if not isinstance(updates[boolean_field], bool):
+                            raise ValueError(f"{label}必须是布尔值")
+                        updates[boolean_field] = int(updates[boolean_field])
                 if "display_title" in updates:
                     updates["display_title"] = str(updates["display_title"]).strip()
                     if len(updates["display_title"]) > MAX_DISPLAY_TITLE_LENGTH:
@@ -948,13 +1301,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json("Not found", 404)
         except ValueError as error:
             self.send_error_json(str(error), 400)
-        except Exception as error:
-            self.send_error_json(str(error), 500)
+        except Exception:
+            LOGGER.exception("PATCH 请求失败 path=%s", self.path)
+            self.send_error_json("服务暂时无法完成请求", 500)
 
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
         try:
             if not self.authorize(parsed.path, write=True):
+                return
+            if parsed.path == "/api/auth/admin/settings/max-devices":
+                data = self.body_json()
+                value = data.get("max_devices")
+                try:
+                    maximum = self.app.auth.set_max_devices(value)
+                except DeviceCapacityError as error:
+                    self.send_error_json(str(error), 409)
+                    return
+                self.send_json({"ok": True, "max_devices": maximum, "active_devices": self.app.auth.active_device_count()})
                 return
             match = re.fullmatch(r"/api/library/([^/]+)/progress", parsed.path)
             if not match:
@@ -995,8 +1359,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"item_id": item_id, "layout": layout, "book_id": actual_book, "page_index": page_index, "anchor_offset": float(anchor_offset), "updated_at": now})
         except ValueError as error:
             self.send_error_json(str(error), 400)
-        except Exception as error:
-            self.send_error_json(str(error), 500)
+        except Exception:
+            LOGGER.exception("PUT 请求失败 path=%s", self.path)
+            self.send_error_json("服务暂时无法完成请求", 500)
 
     def api_get(self, path: str, query: dict[str, list[str]]) -> None:
         if path == "/api/auth/status":
@@ -1006,6 +1371,8 @@ class Handler(BaseHTTPRequestHandler):
                     "device": {"device_id": "loopback", "device_name": "Mac 本机"},
                     "pairing_open": self.app.auth.current_pin() is not None,
                     "csrf_token": self.app.auth.local_csrf(),
+                    "platform": sys.platform,
+                    "lan_restart_supported": sys.platform == "darwin" and LAN_RESTART_SCRIPT.is_file(),
                 })
                 return
             token = self.cookie_token()
@@ -1015,10 +1382,25 @@ class Handler(BaseHTTPRequestHandler):
                 "device": device,
                 "pairing_open": self.app.auth.current_pin() is not None,
                 "csrf_token": self.app.auth.csrf_for(token) if token and device else None,
+                "platform": sys.platform,
+                "lan_restart_supported": sys.platform == "darwin" and LAN_RESTART_SCRIPT.is_file(),
             })
             return
-        if path == "/api/auth/admin/status" and self.is_loopback():
-            self.send_json({"pin": self.app.auth.current_pin(), "devices": self.app.auth.list_devices()})
+        if path == "/api/auth/admin/status":
+            active = self.app.auth.active_device_count()
+            maximum = self.app.auth.max_devices()
+            available = active < maximum
+            self.send_json({
+                "service": self.app.service_status(self.server),
+                "pairing": {
+                    "pin": self.app.auth.current_pin() if available else None,
+                    "open": bool(available and self.app.auth.current_pin()),
+                    "active_devices": active,
+                    "max_devices": maximum,
+                    "capacity_available": available,
+                },
+                "devices": self.app.auth.list_devices(),
+            })
             return
         artifact_match = re.fullmatch(r"/api/tasks/([0-9a-f]+)/artifact", path)
         if artifact_match:
@@ -1100,9 +1482,10 @@ class Handler(BaseHTTPRequestHandler):
             backups = []
             for path_item in sorted(BACKUP_DIR.glob("*.json"), reverse=True):
                 try:
-                    backups.append({"path": str(path_item), **self.app.restore_preview(path_item)})
-                except Exception:
-                    continue
+                    backups.append({"path": str(path_item), "valid": True, **self.app.restore_preview(path_item)})
+                except Exception as error:
+                    LOGGER.warning("备份无效 path=%s error=%s", path_item, error)
+                    backups.append({"path": str(path_item), "valid": False, "created_at": None, "summary": {}, "error": "备份文件无效，无法恢复"})
             self.send_json({"backups": backups})
             return
         if path == "/api/discover":
@@ -1122,6 +1505,9 @@ class Handler(BaseHTTPRequestHandler):
                 seen[external_id] = str(params.get("title", "")) or f"JM{external_id}"
             self.send_json({"items": [{"id": key, "title": value} for key, value in seen.items()][:20]})
             return
+        if path == "/api/incoming":
+            self.send_json({"items": self.app.list_incoming()})
+            return
         self.send_error_json("Not found", 404)
 
     def discover_candidates(self) -> list[dict[str, Any]]:
@@ -1135,7 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
             except PermissionError as error:
                 self.send_error_json(str(error), 429)
                 return
-            except LookupError as error:
+            except (LookupError, DeviceCapacityError) as error:
                 self.send_error_json(str(error), 409)
                 return
             except ValueError as error:
@@ -1160,12 +1546,36 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path == "/api/auth/admin/regenerate" and self.is_loopback():
-            self.send_json({"pin": self.app.auth.regenerate_pin()})
+        if path == "/api/auth/admin/lan/start":
+            try:
+                code, payload = self.app.request_lan_restart(self.server)
+            except LanRestartConflict as error:
+                self.send_error_json(str(error), 409)
+                return
+            except LanAddressError as error:
+                self.send_error_json(str(error), 422)
+                return
+            self.send_json(payload, code)
+            return
+        if path == "/api/auth/admin/lan/stop":
+            try:
+                code, payload = self.app.request_local_restart(self.server)
+            except LanRestartConflict as error:
+                self.send_error_json(str(error), 409)
+                return
+            self.send_json(payload, code)
+            return
+        if path == "/api/auth/admin/regenerate":
+            try:
+                generated = self.app.auth.regenerate_pin()
+            except DeviceCapacityError as error:
+                self.send_error_json(str(error), 409)
+                return
+            self.send_json({"pin": generated})
             return
         revoke_match = re.fullmatch(r"/api/auth/admin/devices/([0-9a-f]+)/revoke", path)
-        if revoke_match and self.is_loopback():
-            self.send_json({"ok": self.app.auth.revoke(revoke_match.group(1))})
+        if revoke_match:
+            self.send_json({"ok": self.app.auth.revoke(revoke_match.group(1)), "active_devices": self.app.auth.active_device_count()})
             return
         if path == "/api/library/titles/import/preview":
             filename, raw = self.body_multipart_file()
@@ -1340,7 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.split("/")
         if len(parts) == 4 and parts[2] == "thumb":
             item_id = unquote(parts[3])
-            row = self.app.db.execute("SELECT id, cover_relpath, modified_ns FROM library_items WHERE id=?", (item_id,)).fetchone()
+            row = self.app.db.execute("SELECT id, cover_relpath, modified_ns, cover_fingerprint FROM library_items WHERE id=?", (item_id,)).fetchone()
             if not row or not row["cover_relpath"]:
                 self.send_error_json("缩略图不存在", 404)
                 return
@@ -1348,7 +1758,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.app.is_allowed_library_path(source) or not source.is_file():
                 self.send_error_json("书库文件不可用", 404)
                 return
-            target = self.app.thumbnail_service.ensure_thumbnail(item_id, source, row["modified_ns"])
+            version = row["cover_fingerprint"] or self.app.thumbnail_service.source_version(source)
+            target = self.app.thumbnail_service.ensure_thumbnail(item_id, source, version)
             self.send_file(target, "image/jpeg", cache=True)
             return
         if len(parts) == 4 and parts[2] == "discover-cover":
@@ -1383,6 +1794,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("书库文件不可用", 404)
                 return
             self.send_file(target, self.app.thumbnail_service.mime_type(target), cache=False)
+            return
+        if len(parts) == 5 and parts[2] == "page-thumb":
+            item_id = unquote(parts[3])
+            try:
+                page_index = int(parts[4])
+            except ValueError:
+                self.send_error_json("页码无效", 400)
+                return
+            row = self.app.db.execute("SELECT relpath FROM pages WHERE item_id=? AND page_index=?", (item_id, page_index)).fetchone()
+            if not row:
+                self.send_error_json("页面不存在", 404)
+                return
+            source = (DOWNLOADS_DIR / row["relpath"]).resolve()
+            if not self.app.is_allowed_library_path(source) or not source.is_file():
+                self.send_error_json("书库文件不可用", 404)
+                return
+            version = self.app.thumbnail_service.source_version(source)
+            target = self.app.thumbnail_service.ensure_thumbnail(f"{item_id}:page:{page_index}", source, version)
+            self.send_file(target, "image/jpeg", cache=True)
             return
         self.send_error_json("Not found", 404)
 
@@ -1423,24 +1853,40 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve() -> None:
-    app = App()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    server.app = app  # type: ignore[attr-defined]
-    print(f"JMComic WebUI 已启动：http://{HOST}:{PORT}")
-    print(f"允许网段：{ALLOWED_NETWORKS}")
-    pin = app.auth.current_pin()
-    print(f"配对 PIN：{pin}（首次成功配对前持续有效）" if pin else "配对状态：当前没有开放的 PIN")
-    print(f"本机设备管理：http://127.0.0.1:{PORT}/admin.html")
+    ensure_directories()
+    instance_lock = DataDirectoryLock(DATA_DIR / ".instance.lock", f"pid={os.getpid()} host={HOST} port={PORT}")
     try:
+        instance_lock.acquire()
+    except InstanceAlreadyRunning as error:
+        print(f"JMComic WebUI 未启动：{error}", file=sys.stderr)
+        return
+    handler = RotatingFileHandler(LOG_DIR / "webui.log", maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    app: App | None = None
+    server: ThreadingHTTPServer | None = None
+    try:
+        app = App()
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server.app = app  # type: ignore[attr-defined]
+        print(f"JMComic WebUI 已启动：http://{HOST}:{PORT}")
+        print(f"允许网段：{ALLOWED_NETWORKS}")
+        pin = app.auth.current_pin()
+        print(f"配对 PIN：{pin}（首次成功配对前持续有效）" if pin else "配对状态：当前没有开放的 PIN")
+        print(f"本机设备管理：http://127.0.0.1:{PORT}/admin.html")
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nJMComic WebUI 已停止")
     finally:
-        server.server_close()
-        app.tasks.shutdown(wait=False)
-        app.export_tasks.shutdown(wait=False)
-        app.download_tasks.shutdown(wait=False)
-        app.db.close()
+        if server is not None:
+            server.server_close()
+        if app is not None:
+            app.tasks.shutdown(wait=True)
+            app.scan_tasks.shutdown(wait=True)
+            app.export_tasks.shutdown(wait=True)
+            app.download_tasks.shutdown(wait=True)
+            app.db.close()
+        handler.close()
+        instance_lock.release()
 
 
 if __name__ == "__main__":

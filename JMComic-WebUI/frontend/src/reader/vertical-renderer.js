@@ -71,7 +71,14 @@ export class VerticalRenderer {
     retry.type = 'button';
     retry.className = 'vertical-retry';
     retry.textContent = `第 ${page.page_index + 1} 张加载失败 · 重试`;
-    retry.onclick = () => { retry.remove(); this.load(page.page_index, true); };
+    retry.onclick = () => {
+      retry.remove();
+      holder.replaceChildren(image);
+      holder.classList.remove('vertical-page-error');
+      const entry = this.entries.find((candidate) => candidate.page.page_index === page.page_index);
+      if (entry) entry.loaded = false;
+      this.load(page.page_index, true);
+    };
     holder.replaceChildren(retry);
     onNotice?.(`第 ${page.page_index + 1} 张图片加载失败，可重试`, true);
   }
